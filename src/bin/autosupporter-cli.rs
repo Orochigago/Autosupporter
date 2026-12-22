@@ -7,6 +7,7 @@ use autosupporter::core::calibration::{apply_feedback, CalibrationState, PrintFe
 use autosupporter::core::db::DatabaseRegistry;
 use autosupporter::core::engine::TriangulationEngine;
 use autosupporter::core::models::TriangulationRequest;
+use autosupporter::core::satellite::find_elegoo_satellite;
 use autosupporter::core::slicer::{find_uvtools, sidecar_status};
 use serde::{Deserialize, Serialize};
 
@@ -185,8 +186,25 @@ fn main() {
                 }
             }
         }
+        "open-satellite" => {
+            let Some(stl_path) = args.get(2) else {
+                eprintln!("{{\"error\": \"usage: autosupporter-cli open-satellite <model.stl>\"}}");
+                std::process::exit(2);
+            };
+            let Some(exe) = find_elegoo_satellite() else {
+                eprintln!("{{\"error\": \"ELEGOO SatelLite.exe not found\"}}");
+                std::process::exit(4);
+            };
+            match std::process::Command::new(&exe).arg(stl_path).spawn() {
+                Ok(_) => println!("{{\"ok\": true, \"launched\": \"{}\"}}", stl_path.replace('\\', "\\\\")),
+                Err(e) => {
+                    eprintln!("{{\"error\": \"failed to launch ELEGOO SatelLite: {e}\"}}");
+                    std::process::exit(4);
+                }
+            }
+        }
         _ => {
-            println!("Usage: autosupporter-cli <list|triangulate|feedback|convert>");
+            println!("Usage: autosupporter-cli <list|triangulate|feedback|convert|open-satellite>");
         }
     }
 }

@@ -7,8 +7,12 @@ use thiserror::Error;
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::mesh::{Mesh, MeshAnalysis, MeshError};
 use crate::core::models::{MeshMetrics, TriangulationRequest, TriangulationResult};
-use crate::core::orient::find_best_orientation;
-use crate::core::supports::{generate_supports, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM};
+use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
+use crate::core::support_mesh::build_supported_model_mesh;
+use crate::core::supports::{
+    generate_supports, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM,
+    MULTI_PLATE_RAFT_CLEARANCE_MM,
+};
 
 #[derive(Debug, Error)]
 pub enum PlateError {
@@ -371,11 +375,28 @@ impl PlateStore {
         }
 
         let is_multi_plate = self.state.models.len() > 1;
-        let crit_angle = if is_multi_plate { 36.0 } else { 38.0 };
+        let crit_angle = if is_multi_plate { 33.0 } else { 36.0 };
         let z_lift = if self.state.settings.auto_supports {
-            DEFAULT_RAFT_CLEARANCE_MM
+            if is_multi_plate {
+                MULTI_PLATE_RAFT_CLEARANCE_MM
+            } else {
+                DEFAULT_RAFT_CLEARANCE_MM
+            }
         } else {
             0.0
+        };
+
+        let (px_um, py_um) = engine
+            .db()
+            .find_printer(&self.state.settings.printer_id)
+            .map(|p| (p.pixel_xy_um.x, p.pixel_xy_um.y))
+            .unwrap_or((14.0, 19.0));
+        let orient_opts = OrientOptions {
+            pixel_x_um: px_um,
+            pixel_y_um: py_um,
+            layer_height_mm: self.state.settings.layer_height_mm,
+            critical_overhang_angle_deg: crit_angle,
+            allow_inversion: false,
         };
 
         let uploads_dir = self.uploads_dir.clone();
@@ -392,7 +413,7 @@ impl PlateStore {
 
             let (rx, ry, rz, base_area, base_overhang) =
                 if self.state.settings.auto_orient && !m.manual_orientation {
-                    let o = find_best_orientation(&scaled_base, crit_angle);
+                    let o = find_best_orientation_semantic(&scaled_base, &orient_opts);
                     (
                         o.rx_deg,
                         o.ry_deg,
@@ -480,13 +501,41 @@ impl PlateStore {
         }
         if self.state.settings.auto_supports {
             for (idx, floor_mesh) in loaded_meshes {
-                let sup = generate_supports(&floor_mesh, &support_preset, DEFAULT_RAFT_CLEARANCE_MM);
+                let sup = generate_supports(&floor_mesh, &support_preset, z_lift);
                 self.state.models[idx].supports = Some(sup);
             }
         }
 
         self.state.last_triangulation = Some(result);
         Ok(())
+    }
+
+    /// Merges all oriented/lifted models and their generated 3D support structures into a single STL.
+    pub fn build_supported_plate_mesh(&self) -> Result<(Mesh, TriangulationResult), PlateError> {
+        if self.state.models.is_empty() {
+            return Err(PlateError::EmptyPlate);
+        }
+        let tri = self
+            .state
+            .last_triangulation
+            .clone()
+            .ok_or(PlateError::EmptyPlate)?;
+
+        let mut merged_tris = Vec::new();
+        for m in &self.state.models {
+            let stl_path = self.uploads_dir.join(&m.stl_filename);
+            let bytes = fs::read(&stl_path)?;
+            let lifted_mesh = Mesh::from_stl_bytes(&bytes)?;
+            let combined = if let Some(sup) = &m.supports {
+                build_supported_model_mesh(&lifted_mesh, sup)
+            } else {
+                lifted_mesh
+            };
+            for t in combined.triangles {
+                merged_tris.push(t.translate(m.offset_x_mm, m.offset_y_mm, 0.0));
+            }
+        }
+        Ok((Mesh { triangles: merged_tris }, tri))
     }
 }
 

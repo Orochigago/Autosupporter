@@ -300,6 +300,12 @@ summary:focus-visible {
   gap: 2px;
 }
 
+.export-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .export-row {
   display: grid;
   grid-template-columns: 1fr 1fr;

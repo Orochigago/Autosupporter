@@ -15,6 +15,7 @@ use crate::core::calibration::{apply_feedback, CalibrationAdjustment, Calibratio
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, TriangulationResult};
 use crate::core::plate::{ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore};
+use crate::core::satellite::{export_plate_for_satellite, SatelliteExportReport};
 use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
@@ -94,6 +95,16 @@ pub struct ExportRequest {
     pub format: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OpenSatelliteRequest {
+    #[serde(default = "default_true")]
+    pub launch: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_export_format() -> String {
     "goo".to_string()
 }
@@ -141,6 +152,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/plate/models/{id}/stl", get(get_plate_model_stl))
         .route("/api/plate/arrange", post(arrange_plate))
         .route("/api/plate/export", post(export_plate))
+        .route("/api/plate/open-satellite", post(open_satellite))
         .fallback_service(ServeDir::new(web_dir))
         .with_state(state)
 }
@@ -444,6 +456,42 @@ async fn export_plate(
         message: e.to_string(),
         details: None,
     })?;
+
+    Ok(Json(report))
+}
+
+async fn open_satellite(
+    State(state): State<AppState>,
+    Json(req): Json<OpenSatelliteRequest>,
+) -> Result<Json<SatelliteExportReport>, ApiError> {
+    let plate_arc = state.plate.clone();
+    let exports_dir = state.exports_dir.clone();
+    let launch = req.launch;
+
+    let report = tokio::task::spawn_blocking(move || -> Result<SatelliteExportReport, ApiError> {
+        let (mesh, tri) = {
+            let store = plate_arc.lock().map_err(|_| ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "INTERNAL_ERROR",
+                message: "plate state lock poisoned".to_string(),
+                details: None,
+            })?;
+            store.build_supported_plate_mesh().map_err(map_plate_err)?
+        };
+        export_plate_for_satellite(&mesh, &exports_dir, &tri, launch).map_err(|e| ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "SATELLITE_ERROR",
+            message: e.to_string(),
+            details: None,
+        })
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("satellite export task failed: {e}"),
+        details: None,
+    })??;
 
     Ok(Json(report))
 }

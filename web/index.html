@@ -86,13 +86,18 @@
           <div id="sidebar-error" class="inline-error" role="alert" hidden></div>
           <div id="export-status" class="export-status" aria-live="polite" hidden></div>
 
-          <div class="export-row">
-            <select id="export-format" aria-label="Formato esportazione">
-              <option value="goo">.goo (Elegoo)</option>
-              <option value="ctb">.ctb</option>
-              <option value="sl1">.sl1 (Prusa)</option>
-            </select>
-            <button id="export-btn" type="button" class="btn-primary">Esporta</button>
+          <div class="export-stack">
+            <button id="satellite-btn" type="button" class="btn-primary">
+              Apri in ELEGOO SatelLite
+            </button>
+            <div class="export-row">
+              <select id="export-format" aria-label="Formato esportazione">
+                <option value="goo">.goo (Elegoo)</option>
+                <option value="ctb">.ctb</option>
+                <option value="sl1">.sl1 (Prusa)</option>
+              </select>
+              <button id="export-btn" type="button" class="btn-secondary">Esporta (Prusa)</button>
+            </div>
           </div>
         </div>
       </aside>

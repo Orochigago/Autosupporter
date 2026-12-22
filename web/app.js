@@ -29,6 +29,7 @@ const els = {
   exportStatus: document.getElementById("export-status"),
   exportFormat: document.getElementById("export-format"),
   exportBtn: document.getElementById("export-btn"),
+  satelliteBtn: document.getElementById("satellite-btn"),
   viewport: document.getElementById("viewport"),
   plateDims: document.getElementById("plate-dims"),
   hudHint: document.getElementById("hud-hint"),
@@ -113,16 +114,32 @@ const partMatSelected = new THREE.MeshStandardMaterial({
   roughness: 0.38,
   metalness: 0.2,
 });
-const supportMat = new THREE.MeshStandardMaterial({
-  color: 0xe5a00d,
-  roughness: 0.5,
-  metalness: 0.1,
-});
+const supportMats = {
+  anchor: new THREE.MeshStandardMaterial({ color: 0xdc5b5b, roughness: 0.45, metalness: 0.1 }),
+  micro: new THREE.MeshStandardMaterial({ color: 0x60a5fa, roughness: 0.45, metalness: 0.1 }),
+  light: new THREE.MeshStandardMaterial({ color: 0xe5a00d, roughness: 0.45, metalness: 0.1 }),
+  medium: new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.45, metalness: 0.1 }),
+  heavy: new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.45, metalness: 0.1 }),
+  trunk: new THREE.MeshStandardMaterial({ color: 0xa68b5b, roughness: 0.55, metalness: 0.15 }),
+  bracing: new THREE.MeshStandardMaterial({ color: 0x6b7280, roughness: 0.6, metalness: 0.2 }),
+};
 const raftMat = new THREE.MeshStandardMaterial({
   color: 0x3c4149,
   roughness: 0.75,
   metalness: 0.15,
 });
+
+function addSegmentMesh(group, p0, p1, r0, r1, mat, modelId, radialSegs = 6) {
+  const dir = new THREE.Vector3().subVectors(p1, p0);
+  const len = dir.length();
+  if (len < 0.05) return;
+  const geo = new THREE.CylinderGeometry(r1, r0, len, radialSegs);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.addVectors(p0, p1).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  mesh.userData.modelId = modelId;
+  group.add(mesh);
+}
 
 function resizeRenderer() {
   const w = els.viewport.clientWidth || 640;
@@ -242,25 +259,63 @@ async function syncModels3D(models) {
       group.add(partMesh);
 
       if (m.supports) {
-        const { raft, pillars } = m.supports;
-        const rw = Math.max(1, raft.max_x - raft.min_x);
-        const rd = Math.max(1, raft.max_y - raft.min_y);
-        const rcX = 0.5 * (raft.min_x + raft.max_x);
-        const rcY = 0.5 * (raft.min_y + raft.max_y);
-        const raftMesh = new THREE.Mesh(new THREE.BoxGeometry(rw, raft.thickness_mm, rd), raftMat);
-        raftMesh.position.set(rcX, raft.thickness_mm / 2, -rcY);
-        raftMesh.userData.modelId = m.id;
-        group.add(raftMesh);
+        const { raft, tips, trunks, branches, bracing } = m.supports;
 
-        for (const p of pillars) {
-          const h = Math.max(0.4, p.z_top - p.z_base);
-          const pillar = new THREE.Mesh(
-            new THREE.CylinderGeometry(p.tip_diameter_mm * 0.5, p.shaft_diameter_mm * 0.5, h, 6),
-            supportMat,
+        // 1. Contoured Skate Raft feet (45° bevel)
+        for (const foot of raft.feet || []) {
+          const rBot = Math.max(1.6, foot.radius_mm);
+          const rTop = Math.max(0.8, rBot - raft.thickness_mm);
+          const fMesh = new THREE.Mesh(
+            new THREE.CylinderGeometry(rTop, rBot, raft.thickness_mm, 10),
+            raftMat,
           );
-          pillar.position.set(p.x, p.z_base + h / 2, -p.y);
-          pillar.userData.modelId = m.id;
-          group.add(pillar);
+          fMesh.position.set(foot.x, raft.thickness_mm / 2, -foot.y);
+          fMesh.userData.modelId = m.id;
+          group.add(fMesh);
+        }
+
+        // 2. Parent trunks
+        for (const tr of trunks || []) {
+          addSegmentMesh(
+            group,
+            new THREE.Vector3(tr.base_x, tr.z_base, -tr.base_y),
+            new THREE.Vector3(tr.top_x, tr.top_z, -tr.top_y),
+            tr.lower_diameter_mm * 0.5,
+            tr.upper_diameter_mm * 0.5,
+            tr.is_anchor ? supportMats.anchor : supportMats.trunk,
+            m.id,
+            8,
+          );
+        }
+
+        // 3. Child branches + color-coded tips
+        for (const br of branches || []) {
+          const tip = tips?.[br.tip_index];
+          const mat = supportMats[tip?.class] || supportMats.light;
+          addSegmentMesh(
+            group,
+            new THREE.Vector3(br.start_x, br.start_z, -br.start_y),
+            new THREE.Vector3(br.end_x, br.end_z, -br.end_y),
+            br.diameter_mm * 0.5,
+            (tip?.tip_diameter_mm ?? 0.3) * 0.5,
+            mat,
+            m.id,
+            6,
+          );
+        }
+
+        // 4. Thin selective cross-bracing
+        for (const st of bracing || []) {
+          addSegmentMesh(
+            group,
+            new THREE.Vector3(st.x1, st.z1, -st.y1),
+            new THREE.Vector3(st.x2, st.z2, -st.y2),
+            st.diameter_mm * 0.5,
+            st.diameter_mm * 0.5,
+            supportMats.bracing,
+            m.id,
+            6,
+          );
         }
       }
 
@@ -405,8 +460,8 @@ function renderPlate(resp, reloadMeshes = true) {
   const sc = resp.sidecars;
 
   const prusaOk = Boolean(sc?.prusa_slicer_path);
-  const uvOk = Boolean(sc?.uvtools_path);
-  els.sidecarStatus.textContent = `PrusaSlicer ${prusaOk ? "pronto" : "assente"} · UVtools ${uvOk ? "pronto" : "assente"}`;
+  const satOk = Boolean(sc?.elegoo_satellite_path);
+  els.sidecarStatus.textContent = `SatelLite ${satOk ? "pronto" : "assente"} · PrusaSlicer ${prusaOk ? "pronto" : "assente"}`;
 
   els.printerSelect.value = settings.printer_id;
   els.resinSelect.value = settings.resin_id;
@@ -432,7 +487,10 @@ function renderPlate(resp, reloadMeshes = true) {
     const name = document.createElement("span");
     name.className = "model-name";
     name.textContent = m.name;
-    const pillars = m.supports ? `${m.supports.pillars.length} supporti` : "senza supporti";
+    const c = m.supports?.counts;
+    const pillars = c
+      ? `${c.anchor}A · ${c.light}L · ${c.micro}µ · ${c.bracing_struts} br`
+      : "senza supporti";
     const sub = document.createElement("span");
     sub.className = "model-sub";
     sub.textContent = `${m.analysis.volume_cm3.toFixed(1)} cm³ · rot ${m.rx_deg}°/${m.ry_deg}° · ${pillars}`;
@@ -608,6 +666,22 @@ async function deleteModel(id) {
   }
 }
 
+async function openInSatellite() {
+  showError("");
+  showStatus("Esportazione piatto supportato e avvio ELEGOO SatelLite...");
+  try {
+    const rep = await apiJson("/api/plate/open-satellite", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ launch: true }),
+    });
+    showStatus(`Aperto in SatelLite: ${rep.stl_path} (${rep.triangle_count} tri)`);
+  } catch (err) {
+    showStatus("");
+    showError(err.message);
+  }
+}
+
 async function exportPlate() {
   showError("");
   showStatus("Slicing in corso con PrusaSlicer CLI...");
@@ -706,6 +780,7 @@ async function init() {
   els.autoOrient.addEventListener("change", saveSettings);
   els.autoSupports.addEventListener("change", saveSettings);
   els.applyAdvBtn.addEventListener("click", saveSettings);
+  els.satelliteBtn.addEventListener("click", openInSatellite);
   els.exportBtn.addEventListener("click", exportPlate);
   els.toolOrbit.addEventListener("click", () => setTool("orbit"));
   els.toolMove.addEventListener("click", () => setTool("move"));

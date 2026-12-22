@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::models::TriangulationResult;
+use crate::core::satellite::find_elegoo_satellite;
 
 #[derive(Debug, Error)]
 pub enum SlicerError {
@@ -20,6 +21,7 @@ pub enum SlicerError {
 pub struct SidecarStatus {
     pub prusa_slicer_path: Option<String>,
     pub uvtools_path: Option<String>,
+    pub elegoo_satellite_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,7 @@ pub fn sidecar_status() -> SidecarStatus {
     SidecarStatus {
         prusa_slicer_path: find_prusa_slicer().map(|p| p.display().to_string()),
         uvtools_path: find_uvtools().map(|p| p.display().to_string()),
+        elegoo_satellite_path: find_elegoo_satellite().map(|p| p.display().to_string()),
     }
 }
 
