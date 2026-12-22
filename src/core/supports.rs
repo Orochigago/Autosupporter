@@ -7,8 +7,8 @@ use crate::core::collision::VoxelCollider;
 use crate::core::mesh::{Mesh, Vec3};
 use crate::core::models::SupportPreset;
 
-pub const DEFAULT_RAFT_CLEARANCE_MM: f64 = 4.0;
-pub const MULTI_PLATE_RAFT_CLEARANCE_MM: f64 = 5.0;
+pub const DEFAULT_RAFT_CLEARANCE_MM: f64 = 5.0;
+pub const MULTI_PLATE_RAFT_CLEARANCE_MM: f64 = 5.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,7 +259,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
                 n_sum.y += cell.normal_sum.y;
                 n_sum.z += cell.normal_sum.z;
 
-                if !has_support_below && cell_count >= 3 {
+                if !has_support_below {
                     if let Some(p_map) = prev {
                         'nbr_check: for dx in -1..=1 {
                             for dy in -1..=1 {
@@ -285,7 +285,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
                 }
             }
 
-            if !has_support_below && cell_count >= 3 {
+            if !has_support_below {
                 let n_len = n_sum.length();
                 let normal = if n_len > 0.05 {
                     let unit = Vec3::new(n_sum.x / n_len, n_sum.y / n_len, n_sum.z / n_len);
@@ -325,8 +325,41 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
 
 /// Public zero-decimation island detection for highlighting unsupported red spots before supports.
 pub fn detect_islands_for_mesh(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<DetectedIsland> {
+    let collider = VoxelCollider::from_mesh_lifted(oriented_at_floor, z_lift_mm);
+    detect_islands_with_collider(oriented_at_floor, z_lift_mm, &collider)
+}
+
+fn detect_islands_with_collider(
+    oriented_at_floor: &Mesh,
+    z_lift_mm: f64,
+    collider: &VoxelCollider,
+) -> Vec<DetectedIsland> {
+    let b = oriented_at_floor.bounds();
+    let model_center = Vec3::new(
+        0.5 * (b.min.x + b.max.x),
+        0.5 * (b.min.y + b.max.y),
+        0.5 * (b.min.z + b.max.z) + z_lift_mm,
+    );
     detect_true_islands(oriented_at_floor, z_lift_mm)
         .into_iter()
+        .filter(|isl| {
+            // Keep all external spikes (even 1-voxel sharp hook tips!); discard only sealed internal-cavity noise.
+            if isl.cell_count > 2 {
+                return true;
+            }
+            !find_clear_necks_multi(
+                collider,
+                isl.min_pt,
+                model_center,
+                0.5,
+                &[0.85, 0.65, 0.50],
+                0.12,
+                0.18,
+                0.35,
+                1,
+            )
+            .is_empty()
+        })
         .map(|isl| DetectedIsland {
             x: round2(isl.min_pt.x),
             y: round2(isl.min_pt.y),
@@ -350,10 +383,9 @@ pub fn generate_supports(
     preset: &SupportPreset,
     z_lift_mm: f64,
 ) -> GeneratedSupports {
-    let mut islands = detect_islands_for_mesh(oriented_at_floor, z_lift_mm);
-    let detected_islands = islands.len();
-
     let collider = VoxelCollider::from_mesh_lifted(oriented_at_floor, z_lift_mm);
+    let mut islands = detect_islands_with_collider(oriented_at_floor, z_lift_mm, &collider);
+    let detected_islands = islands.len();
     let raw_bounds = oriented_at_floor.bounds();
     let mut bounds = raw_bounds.clone();
     bounds.min.z += z_lift_mm;
@@ -377,17 +409,17 @@ pub fn generate_supports(
     for isl in &mut islands {
         let pt = Vec3::new(isl.x, isl.y, isl.z);
         let n = Vec3::new(isl.nx, isl.ny, isl.nz);
-        let is_lowest = isl.z <= bounds.min.z + 1.5;
+        let is_lowest = isl.z <= bounds.min.z + 2.0;
         let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
-            if is_lowest && anchor_count < 4 {
+            if is_lowest && anchor_count < 6 {
                 (
                     SupportClass::Anchor,
-                    round2((preset.tip_diameter_mm * 1.55).clamp(0.45, 0.60)),
-                    0.20,
+                    0.58,
+                    0.25,
                     "cone_60",
                     "local_minimum",
                 )
-            } else if isl.cell_count <= 12 {
+            } else if isl.cell_count <= 14 {
                 (
                     SupportClass::Micro,
                     0.20,
@@ -398,7 +430,7 @@ pub fn generate_supports(
             } else {
                 (
                     SupportClass::Light,
-                    round2(preset.tip_diameter_mm.clamp(0.28, 0.32)),
+                    0.28,
                     0.08,
                     "micro_sphere",
                     "true_island",
@@ -650,23 +682,23 @@ pub fn generate_supports(
                     {
                         (
                             SupportClass::Heavy,
-                            round2(preset.tip_diameter_mm.clamp(0.55, 0.70)),
-                            0.26,
+                            0.58,
+                            0.25,
                             "cone_60",
                             "heavy_structural",
                         )
                     } else if cand.area > 2.8 && !cand.is_front_salient {
                         (
                             SupportClass::Medium,
-                            0.42,
-                            0.14,
+                            0.38,
+                            0.13,
                             "micro_sphere",
                             "standard_overhang",
                         )
                     } else {
                         (
                             SupportClass::Light,
-                            round2(preset.tip_diameter_mm.clamp(0.26, 0.32)),
+                            0.28,
                             0.08,
                             "micro_sphere",
                             "standard_overhang",
@@ -771,16 +803,12 @@ pub fn generate_supports(
         }
     }
 
-    // Scale parent trunk shaft +4% per child branch capped at +40% (Antigravity Spec §3).
+    // Scale parent trunk shaft +4% per child branch capped at +35% (Trench Crusade spec).
     for tr in &mut trunks {
-        let growth = (1.0 + 0.04 * (tr.child_count.saturating_sub(1)) as f64).min(1.40);
-        let base_upper = if tr.is_anchor {
-            (preset.shaft_diameter_mm * 1.45).max(1.50)
-        } else {
-            preset.shaft_diameter_mm
-        };
+        let growth = (1.0 + 0.04 * (tr.child_count.saturating_sub(1)) as f64).min(1.35);
+        let base_upper = if tr.is_anchor { 1.55 } else { 0.90 };
         tr.upper_diameter_mm = round2(base_upper * growth);
-        tr.lower_diameter_mm = round2((base_upper * growth * 1.22).clamp(1.10, 2.60));
+        tr.lower_diameter_mm = round2((base_upper * growth * 1.15).clamp(0.95, 2.20));
     }
 
     // Selective thin single-diagonal cross-bracing (collision-checked against model mesh).
@@ -1037,18 +1065,14 @@ fn route_tip_collision_free(
     let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
     let is_anchor = tip.class == SupportClass::Anchor;
     let branch_diam = branch_diam_override.unwrap_or(match tip.class {
-        SupportClass::Micro => 0.72,
-        SupportClass::Light => 0.95,
-        SupportClass::Medium => 1.25,
-        SupportClass::Heavy | SupportClass::Anchor => 1.65,
+        SupportClass::Micro => 0.78,
+        SupportClass::Light => 0.90,
+        SupportClass::Medium => 1.05,
+        SupportClass::Heavy | SupportClass::Anchor => 1.45,
     });
     let branch_r = branch_diam * 0.5;
-    let base_upper = if is_anchor {
-        (preset.shaft_diameter_mm * 1.45).max(1.50)
-    } else {
-        preset.shaft_diameter_mm
-    };
-    let trunk_clearance = base_upper * 0.5 * 1.40 + trunk_pad;
+    let base_upper = if is_anchor { 1.55 } else { 0.90 };
+    let trunk_clearance = base_upper * 0.5 * 1.35 + trunk_pad;
     let branch_clearance = branch_r + branch_pad;
     let max_tan = 50.0_f64.to_radians().tan();
 
@@ -1145,7 +1169,11 @@ fn route_tip_collision_free(
                 let ang = out_ang + TAU * (step as f64) / 16.0;
                 let tx = neck.x + r * ang.cos();
                 let ty = neck.y + r * ang.sin();
-                let junc_z = (neck.z - (r * 1.05).max(1.8)).clamp(j_min, j_max);
+                let junc_z = (neck.z - (r / max_tan).max(1.8)).clamp(j_min, j_max);
+                let dz = neck.z - junc_z;
+                if dz <= 0.25 || r / dz > max_tan {
+                    continue;
+                }
             let junc = Vec3::new(tx, ty, junc_z);
             if junc.minus(neck).length() > 14.5 {
                 continue;
@@ -1174,7 +1202,7 @@ fn route_tip_collision_free(
         }
     }
 
-    // 4. Multi-height 2-segment external elbow (tall trunk -> elbow -> short branch <= 13 mm).
+    // 4. Multi-height 2-segment external elbow (strictly <= 50 deg from vertical on every segment).
     let elbow_radii_std = [3.0, 5.0, 7.5, 10.0, 12.5];
     let elbow_radii_ext = [2.0, 4.0, 6.5, 9.0, 12.0, 15.0, 18.0];
     let elbow_radii: &[f64] = if extra_elbow_mode {
@@ -1183,36 +1211,29 @@ fn route_tip_collision_free(
         &elbow_radii_std
     };
     let ang_steps: usize = if extra_elbow_mode { 24 } else { 16 };
-    let dz_offs_std = [2.2, 1.4, 0.8];
-    let dz_offs_ext = [2.5, 1.5, 0.8, 0.3];
-    let dz_offs: &[f64] = if extra_elbow_mode {
-        &dz_offs_ext
-    } else {
-        &dz_offs_std
-    };
-    let trunk_top_max = (neck.z - 1.2).max(z_base + 1.0);
-    let trunk_top_z = (neck.z - 3.5).clamp(z_base + 1.0, trunk_top_max);
-    let e_min = trunk_top_z + 0.4;
-    let e_max = neck.z - 0.3;
-    if e_min > e_max {
-        return None;
-    }
     for &r in elbow_radii {
-        for step in 0..ang_steps {
-            let ang = out_ang + TAU * (step as f64) / (ang_steps as f64);
-            let tx = neck.x + r * ang.cos();
-            let ty = neck.y + r * ang.sin();
-            if !collider.vertical_drop_clear(tx, ty, trunk_top_z, z_base, trunk_clearance) {
+        let min_dz = (r / max_tan).max(1.5);
+        for dz_mult in [1.02, 1.25, 1.55] {
+            let elbow_z = (neck.z - min_dz * dz_mult).clamp(z_base + 1.0, neck.z - 1.0);
+            let elbow_dz = neck.z - elbow_z;
+            if elbow_dz <= 0.25 || r / elbow_dz > max_tan {
                 continue;
             }
-            let junc = Vec3::new(tx, ty, trunk_top_z);
-            for &dz_off in dz_offs {
-                let elbow_z = (neck.z - dz_off).clamp(e_min, e_max);
-                if elbow_z <= trunk_top_z + 0.2 {
+            let trunk_top_z = (elbow_z - 1.5).max(z_base + 0.8);
+            if elbow_z <= trunk_top_z + 0.25 {
+                continue;
+            }
+            for step in 0..ang_steps {
+                let ang = out_ang + TAU * (step as f64) / (ang_steps as f64);
+                let tx = neck.x + r * ang.cos();
+                let ty = neck.y + r * ang.sin();
+                if !collider.vertical_drop_clear(tx, ty, trunk_top_z, z_base, trunk_clearance) {
                     continue;
                 }
+                let junc = Vec3::new(tx, ty, trunk_top_z);
                 let elbow = Vec3::new(tx, ty, elbow_z);
-                if elbow.minus(neck).length() > 14.5 {
+                let max_elbow_len = if extra_elbow_mode { 26.0 } else { 16.0 };
+                if elbow.minus(neck).length() > max_elbow_len {
                     continue;
                 }
                 if collider.segment_clears_mesh(junc, elbow, branch_clearance)

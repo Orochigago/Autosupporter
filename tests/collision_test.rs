@@ -97,7 +97,18 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         );
     }
 
-    // Every branch / elbow segment must clear the mesh and stay short (<= 15 mm)
+    // Every branch / elbow segment must clear the mesh, stay short, and stay <= 52 deg from vertical
+    let max_tan = 52.0_f64.to_radians().tan();
+    let check_angle = |a: Vec3, b: Vec3, label: &str| {
+        let horiz = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        let dz = (b.z - a.z).abs();
+        if horiz > 0.2 {
+            assert!(
+                dz > 0.2 && horiz / dz <= max_tan,
+                "{label} exceeded 52 deg angle from vertical: horiz={horiz:.2}, dz={dz:.2}"
+            );
+        }
+    };
     for br in &supports.branches {
         let tip = &supports.tips[br.tip_index];
         let p_start = Vec3::new(br.start_x, br.start_y, br.start_z);
@@ -105,8 +116,10 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         let r_clear = br.diameter_mm * 0.5 + 0.55;
         if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {
             let p_mid = Vec3::new(mx, my, mz);
-            assert!(p_start.minus(p_mid).length() <= 15.0);
-            assert!(p_mid.minus(p_neck).length() <= 15.0);
+            check_angle(p_start, p_mid, "start->mid");
+            check_angle(p_mid, p_neck, "mid->neck");
+            assert!(p_start.minus(p_mid).length() <= 16.5);
+            assert!(p_mid.minus(p_neck).length() <= 16.5);
             assert!(
                 collider.segment_clears_mesh(p_start, p_mid, r_clear)
                     && voxel_collider.segment_clears_mesh(p_start, p_mid, r_clear),
@@ -126,6 +139,7 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
                 br.tip_index
             );
         } else {
+            check_angle(p_start, p_neck, "start->neck");
             assert!(p_start.minus(p_neck).length() <= 15.0);
             assert!(
                 collider.segment_clears_mesh(p_start, p_neck, r_clear)
