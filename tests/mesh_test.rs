@@ -64,18 +64,27 @@ fn generates_raft_and_vertical_support_pillars() {
         .oriented(35.0, 0.0, 0.0);
     let preset = SupportPreset {
         estimated_mass_g: 10.8,
-        tip_diameter_mm: 0.4,
-        tip_penetration_mm: 0.2,
+        f_tilt: 0.85,
+        f_eta: 1.18,
+        f_mech: 1.10,
+        f_mass: 1.0,
+        tip_diameter_mm: 0.30,
+        tip_penetration_mm: 0.10,
+        shaft_diameter_mm: 1.10,
+        bracing_diameter_mm: 0.61,
+        bracing_trigger_height_mm: 9.1,
+        body_clearance_mm: 0.65,
         cone_draft_angle_deg: 60.0,
-        bracing_spacing_mm: 12.0,
+        bracing_spacing_mm: 10.0,
         raft_thickness_mm: 1.2,
         raft_bevel_deg: 45.0,
-        critical_overhang_angle_deg: 38.0,
+        critical_overhang_angle_deg: 36.0,
         anchor_density: "standard".to_string(),
         suction_cup_warning: false,
     };
     let sup = generate_supports(&mesh, &preset, DEFAULT_RAFT_CLEARANCE_MM);
-    assert!(!sup.pillars.is_empty());
+    assert!(!sup.tips.is_empty());
+    assert!(!sup.trunks.is_empty());
     assert!(sup.raft.max_x > sup.raft.min_x);
     assert!(sup.raft.thickness_mm >= 1.2);
 }

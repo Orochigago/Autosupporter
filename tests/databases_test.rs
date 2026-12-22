@@ -25,7 +25,9 @@ fn loads_initial_printers_and_resin_databases() {
     let resin = db
         .find_resin("anycubic_water_wash_abs_like_3_0")
         .expect("initial resin present");
-    assert_eq!(resin.confidence_tier, ConfidenceTier::Estimated);
+    assert_eq!(resin.confidence_tier, ConfidenceTier::VendorTds);
+    assert!(resin.is_water_wash);
+    assert!((resin.viscosity_25c_mpa_s - 450.0).abs() < f64::EPSILON);
     assert!(resin.ec_mj_cm2.is_none());
     assert!(resin.dp_um.is_none());
 }

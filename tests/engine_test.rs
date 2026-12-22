@@ -60,6 +60,7 @@ fn jacobs_direct_formula_used_when_ec_dp_present() {
         name: "AmeraLabs AMD-3".to_string(),
         confidence_tier: ConfidenceTier::IsoVerified,
         resin_class: ResinClass::HighDetail,
+        is_water_wash: false,
         liquid_density_g_cm3: 1.119,
         solid_density_g_cm3: 1.243,
         viscosity_25c_mpa_s: 390.0,
@@ -134,7 +135,8 @@ fn multi_plate_adjusts_tilt_release_and_overhang_angle() {
     assert_eq!(multi.peel_thermal.transition_layers, 5);
     assert!(multi.peel_thermal.wait_after_retract_s > single.peel_thermal.wait_after_retract_s);
     assert!(multi.peel_thermal.wait_before_lift_s > single.peel_thermal.wait_before_lift_s);
-    assert!((multi.supports.critical_overhang_angle_deg - 36.0).abs() < f64::EPSILON);
+    assert!((single.supports.critical_overhang_angle_deg - 36.0).abs() < f64::EPSILON);
+    assert!((multi.supports.critical_overhang_angle_deg - 33.0).abs() < f64::EPSILON);
     assert_eq!(multi.supports.anchor_density, "high");
 }
 
