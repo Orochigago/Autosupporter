@@ -167,7 +167,8 @@ pub fn build_supported_model_mesh(
             push_tapered_segment(&mut tris, p_start, p_neck, r_shaft, r_shaft * 0.65, 8);
         }
 
-        // Fine tapered neck break-point into tip
+        // Smooth joint sphere at neck transition + fine tapered neck break-point into tip
+        push_uv_sphere(&mut tris, p_neck, r_shaft * 0.66, 5, 8);
         push_tapered_segment(&mut tris, p_neck, p_tip, r_shaft * 0.65, r_tip, 8);
 
         if tip.contact_shape == "micro_sphere" {

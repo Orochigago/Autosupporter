@@ -147,3 +147,41 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         }
     }
 }
+
+#[test]
+fn detects_and_supports_tiny_hanging_islands_above_body() {
+    let mut tris = Vec::new();
+    // Main body box X[-5,5], Y[-5,5], Z[0,25]
+    add_box(&mut tris, Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, 5.0, 25.0));
+    // Tiny hanging beak/hook island high above body at X[6.2, 6.8], Y[-0.3, 0.3], Z[30.0, 32.0]
+    add_box(&mut tris, Vec3::new(6.2, -0.3, 30.0), Vec3::new(6.8, 0.3, 32.0));
+    let mesh = Mesh { triangles: tris };
+
+    let preset = SupportPreset {
+        estimated_mass_g: 28.0,
+        f_tilt: 0.90,
+        f_eta: 1.00,
+        f_mech: 1.05,
+        f_mass: 1.00,
+        tip_diameter_mm: 0.30,
+        tip_penetration_mm: 0.10,
+        shaft_diameter_mm: 1.00,
+        bracing_diameter_mm: 0.55,
+        bracing_trigger_height_mm: 9.1,
+        body_clearance_mm: 0.65,
+        cone_draft_angle_deg: 60.0,
+        bracing_spacing_mm: 8.0,
+        raft_thickness_mm: 1.20,
+        raft_bevel_deg: 45.0,
+        critical_overhang_angle_deg: 36.0,
+        anchor_density: "medium".to_string(),
+        suction_cup_warning: false,
+    };
+
+    let supports = generate_supports(&mesh, &preset, 4.0);
+    assert_eq!(supports.counts.unrouted_islands, 0, "All true islands should be routed");
+    assert!(
+        supports.tips.iter().any(|t| t.x >= 5.8 && t.z >= 33.5 && t.contact_shape == "micro_sphere"),
+        "Tiny hanging island at Z=34 mm must be detected and supported with a micro_sphere tip"
+    );
+}

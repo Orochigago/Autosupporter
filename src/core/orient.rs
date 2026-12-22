@@ -112,6 +112,10 @@ pub fn find_best_orientation_semantic(mesh: &Mesh, opts: &OrientOptions) -> Orie
         (42.0, 0.0),
         (-15.0, 0.0),
         (-theta_v, 0.0),
+        (-25.0, 0.0),
+        (-35.0, 0.0),
+        (-theta_v, 10.0),
+        (-theta_v, -10.0),
         (0.0, 15.0),
         (0.0, -15.0),
         (0.0, theta_v),
@@ -151,7 +155,7 @@ pub fn find_best_orientation_semantic(mesh: &Mesh, opts: &OrientOptions) -> Orie
             .iter()
             .filter(|t| {
                 let n = t.normal();
-                n.z < -0.45 && t.centroid().y < 0.0
+                n.z < -0.35 && t.centroid().y < 0.0
             })
             .map(|t| t.area())
             .sum::<f64>();
@@ -173,9 +177,9 @@ pub fn find_best_orientation_semantic(mesh: &Mesh, opts: &OrientOptions) -> Orie
         // Progressive base penalty: prefer smaller footprint near bottom (Stefan r^4).
         let footprint_term = (analysis.footprint_area_mm2 / max_area_ref.max(analysis.footprint_area_mm2)).min(1.5);
 
-        let score = 0.38 * (analysis.max_area_mm2 / max_area_ref)
-            + 0.28 * (analysis.overhang_area_mm2 / overhang_ref)
-            + 0.12 * saliency_term
+        let score = 0.36 * (analysis.max_area_mm2 / max_area_ref)
+            + 0.26 * (analysis.overhang_area_mm2 / overhang_ref)
+            + 0.18 * saliency_term
             + 0.10 * footprint_term
             + 0.07 * (analysis.height_mm / height_ref)
             + slender_term

@@ -303,11 +303,19 @@ async function syncModels3D(models) {
           if (br.mid_x != null && br.mid_y != null && br.mid_z != null) {
             const pMid = new THREE.Vector3(br.mid_x, br.mid_z, -br.mid_y);
             addSegmentMesh(group, pStart, pMid, rShaft, rShaft * 0.85, mat, m.id, 8);
+            const midJoint = new THREE.Mesh(new THREE.SphereGeometry(rShaft * 0.88, 6, 5), mat);
+            midJoint.position.copy(pMid);
+            midJoint.userData.modelId = m.id;
+            group.add(midJoint);
             addSegmentMesh(group, pMid, pNeck, rShaft * 0.85, rShaft * 0.65, mat, m.id, 8);
           } else {
             addSegmentMesh(group, pStart, pNeck, rShaft, rShaft * 0.65, mat, m.id, 8);
           }
 
+          const neckJoint = new THREE.Mesh(new THREE.SphereGeometry(rShaft * 0.66, 6, 5), mat);
+          neckJoint.position.copy(pNeck);
+          neckJoint.userData.modelId = m.id;
+          group.add(neckJoint);
           addSegmentMesh(group, pNeck, pTip, rShaft * 0.65, rTip, mat, m.id, 8);
 
           if (tip?.contact_shape === "micro_sphere") {
