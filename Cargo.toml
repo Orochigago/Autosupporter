@@ -1,0 +1,20 @@
+[package]
+name = "autosupporter"
+version = "0.1.0"
+edition = "2021"
+description = "MSLA physics-predictive triangulation engine, SDCP v3.0 client, and local workbench"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

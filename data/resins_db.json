@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "resins": [
+    {
+      "id": "anycubic_water_wash_abs_like_3_0",
+      "name": "Anycubic Water-Wash ABS-Like 3.0",
+      "confidence_tier": "estimated",
+      "resin_class": "abs_like",
+      "liquid_density_g_cm3": 1.14,
+      "solid_density_g_cm3": 1.20,
+      "viscosity_25c_mpa_s": 235.0,
+      "viscosity_range_mpa_s": [220.0, 250.0],
+      "shore_hardness": "76D",
+      "tensile_mpa": 44.0,
+      "elongation_pct": 16.0,
+      "hdt_045mpa_c": 78.0,
+      "shrinkage_pct_range": [3.4, 4.24],
+      "ec_mj_cm2": null,
+      "dp_um": null,
+      "pigment_factor_default": 1.0,
+      "estimated_fields": [
+        "liquid_density_g_cm3",
+        "solid_density_g_cm3",
+        "viscosity_25c_mpa_s",
+        "shore_hardness",
+        "tensile_mpa",
+        "elongation_pct",
+        "hdt_045mpa_c",
+        "ec_mj_cm2",
+        "dp_um"
+      ],
+      "hardware_todos": [
+        "TODO(hw): verify Water-Wash ABS-Like 3.0 values against official ISO TDS",
+        "TODO(hw): run 8-zone exposure calibration to measure Ec/Dp or tune k_macchina"
+      ]
+    }
+  ]
+}

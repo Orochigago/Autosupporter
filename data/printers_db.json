@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "printers": [
+    {
+      "id": "elegoo_saturn_4_ultra_12k",
+      "name": "Elegoo Saturn 4 Ultra (12K)",
+      "build_volume_mm": { "x": 218.88, "y": 122.88, "z": 220.0 },
+      "pixel_xy_um": { "x": 19.0, "y": 24.0 },
+      "display_resolution": null,
+      "wavelength_nm": 405,
+      "irradiance_mw_cm2": null,
+      "irradiance_baseline_mw_cm2": 4.25,
+      "has_vat_heater": false,
+      "vat_heater_target_c": null,
+      "release_film": "pfa",
+      "peel_mechanism": "tilt_release",
+      "auto_leveling": true,
+      "network_protocol": "sdcp_v3",
+      "confidence_tier": "vendor_tds",
+      "estimated_fields": ["irradiance_baseline_mw_cm2", "release_film"],
+      "hardware_todos": [
+        "TODO(hw): measure effective irradiance_mw_cm2 at LCD plane",
+        "TODO(hw): confirm stock PFA film thickness on 12K vat",
+        "TODO(hw): validate SDCP v3.0 HTTP upload & camera endpoints on resin firmware"
+      ]
+    },
+    {
+      "id": "elegoo_saturn_4_ultra_16k",
+      "name": "Elegoo Saturn 4 Ultra 16K",
+      "build_volume_mm": { "x": 211.68, "y": 118.37, "z": 220.0 },
+      "pixel_xy_um": { "x": 14.0, "y": 19.0 },
+      "display_resolution": { "x": 15120, "y": 6230 },
+      "wavelength_nm": 405,
+      "irradiance_mw_cm2": null,
+      "irradiance_baseline_mw_cm2": 4.25,
+      "has_vat_heater": true,
+      "vat_heater_target_c": 25.0,
+      "release_film": "pfa",
+      "peel_mechanism": "tilt_release",
+      "auto_leveling": true,
+      "network_protocol": "sdcp_v3",
+      "confidence_tier": "vendor_tds",
+      "estimated_fields": ["irradiance_baseline_mw_cm2", "vat_heater_target_c"],
+      "hardware_todos": [
+        "TODO(hw): measure effective irradiance_mw_cm2 at LCD plane",
+        "TODO(hw): confirm default vat heater target temperature via SDCP telemetry",
+        "TODO(hw): validate SDCP v3.0 HTTP upload & camera endpoints on resin firmware"
+      ]
+    },
+    {
+      "id": "elegoo_mars_5_ultra_9k",
+      "name": "Elegoo Mars 5 Ultra (9K)",
+      "build_volume_mm": { "x": 153.36, "y": 77.76, "z": 165.0 },
+      "pixel_xy_um": { "x": 18.0, "y": 18.0 },
+      "display_resolution": { "x": 8520, "y": 4320 },
+      "wavelength_nm": 405,
+      "irradiance_mw_cm2": null,
+      "irradiance_baseline_mw_cm2": 4.25,
+      "has_vat_heater": false,
+      "vat_heater_target_c": null,
+      "release_film": "pfa",
+      "peel_mechanism": "tilt_release",
+      "auto_leveling": true,
+      "network_protocol": "sdcp_v3",
+      "confidence_tier": "vendor_tds",
+      "estimated_fields": ["irradiance_baseline_mw_cm2", "release_film"],
+      "hardware_todos": [
+        "TODO(hw): measure effective irradiance_mw_cm2 at LCD plane",
+        "TODO(hw): confirm stock release film on Mars 5 Ultra",
+        "TODO(hw): validate SDCP v3.0 HTTP upload & camera endpoints on resin firmware"
+      ]
+    }
+  ]
+}
