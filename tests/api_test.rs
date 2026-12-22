@@ -5,24 +5,63 @@ use std::sync::{Arc, Mutex};
 use autosupporter::api::{build_router, AppState};
 use autosupporter::core::db::DatabaseRegistry;
 use autosupporter::core::engine::TriangulationEngine;
+use autosupporter::core::plate::PlateStore;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-fn test_app() -> axum::Router {
+fn test_app(tag: &str) -> axum::Router {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let db = DatabaseRegistry::load_from_dir(root.join("data")).expect("DB load");
+    let tmp_dir = std::env::temp_dir().join(format!("autosupporter_api_test_{tag}"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let plate = PlateStore::load(&tmp_dir).expect("plate store init");
     let state = AppState {
         engine: Arc::new(TriangulationEngine::new(db)),
         calibrations: Arc::new(Mutex::new(HashMap::new())),
+        plate: Arc::new(Mutex::new(plate)),
+        exports_dir: tmp_dir.join("exports"),
     };
     build_router(state, root.join("web"))
 }
 
+fn cube_ascii_stl(size: f64) -> String {
+    let s = size;
+    let tris = [
+        // Bottom (z=0)
+        ((0.0, 0.0, 0.0), (s, s, 0.0), (s, 0.0, 0.0)),
+        ((0.0, 0.0, 0.0), (0.0, s, 0.0), (s, s, 0.0)),
+        // Top (z=s)
+        ((0.0, 0.0, s), (s, 0.0, s), (s, s, s)),
+        ((0.0, 0.0, s), (s, s, s), (0.0, s, s)),
+        // Front (y=0)
+        ((0.0, 0.0, 0.0), (s, 0.0, 0.0), (s, 0.0, s)),
+        ((0.0, 0.0, 0.0), (s, 0.0, s), (0.0, 0.0, s)),
+        // Back (y=s)
+        ((0.0, s, 0.0), (s, s, s), (s, s, 0.0)),
+        ((0.0, s, 0.0), (0.0, s, s), (s, s, s)),
+        // Left (x=0)
+        ((0.0, 0.0, 0.0), (0.0, 0.0, s), (0.0, s, s)),
+        ((0.0, 0.0, 0.0), (0.0, s, s), (0.0, s, 0.0)),
+        // Right (x=s)
+        ((s, 0.0, 0.0), (s, s, s), (s, 0.0, s)),
+        ((s, 0.0, 0.0), (s, s, 0.0), (s, s, s)),
+    ];
+    let mut out = String::from("solid cube\n");
+    for (a, b, c) in tris {
+        out.push_str(&format!(
+            "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+            a.0, a.1, a.2, b.0, b.1, b.2, c.0, c.1, c.2
+        ));
+    }
+    out.push_str("endsolid cube\n");
+    out
+}
+
 #[tokio::test]
 async fn health_and_catalog_endpoints_return_ok() {
-    let app = test_app();
+    let app = test_app("health");
     let res = app
         .clone()
         .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
@@ -37,7 +76,7 @@ async fn health_and_catalog_endpoints_return_ok() {
 
 #[tokio::test]
 async fn triangulate_returns_404_and_422_with_uniform_error_envelope() {
-    let app = test_app();
+    let app = test_app("tri_err");
 
     let not_found = app
         .clone()
@@ -75,4 +114,63 @@ async fn triangulate_returns_404_and_422_with_uniform_error_envelope() {
     let inv_body: serde_json::Value =
         serde_json::from_slice(&invalid.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(inv_body["error"]["code"], "VALIDATION_ERROR");
+}
+
+#[tokio::test]
+async fn plate_upload_orient_support_and_delete_flow() {
+    let app = test_app("plate_flow");
+    let stl = cube_ascii_stl(20.0);
+
+    let upload_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/models?name=cube.stl")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(stl))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_res.status(), StatusCode::OK);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&upload_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(payload["plate"]["models"].as_array().unwrap().len(), 1);
+    let model = &payload["plate"]["models"][0];
+    let model_id = model["id"].as_str().unwrap().to_string();
+    assert!(model["supports"]["pillars"].as_array().unwrap().len() >= 1);
+    assert!(payload["plate"]["last_triangulation"]["exposure"]["normal_exposure_s"]
+        .as_f64()
+        .unwrap()
+        > 2.0);
+
+    let stl_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/plate/models/{model_id}/stl"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stl_res.status(), StatusCode::OK);
+    let stl_bytes = stl_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(stl_bytes.len() > 84);
+
+    let del_res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/plate/models/{model_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    let del_payload: serde_json::Value =
+        serde_json::from_slice(&del_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(del_payload["plate"]["models"].as_array().unwrap().is_empty());
 }

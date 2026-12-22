@@ -1,3 +1,6 @@
 /target/
 *.log
 .DS_Store
+/data/plate_state.json
+/data/uploads/
+/data/exports/

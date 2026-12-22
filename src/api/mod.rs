@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
@@ -13,12 +14,16 @@ use tower_http::services::ServeDir;
 use crate::core::calibration::{apply_feedback, CalibrationAdjustment, CalibrationState, PrintFeedback};
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, TriangulationResult};
+use crate::core::plate::{PlateError, PlateSettings, PlateState, PlateStore};
+use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<TriangulationEngine>,
     pub calibrations: Arc<Mutex<HashMap<(String, String), CalibrationState>>>,
+    pub plate: Arc<Mutex<PlateStore>>,
+    pub exports_dir: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,6 +64,7 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub printers_count: usize,
     pub resins_count: usize,
+    pub sidecars: SidecarStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +75,27 @@ pub struct PrintersResponse {
 #[derive(Debug, Serialize)]
 pub struct ResinsResponse {
     pub resins: Vec<ResinSpec>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlateResponse {
+    pub plate: PlateState,
+    pub sidecars: SidecarStatus,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadModelQuery {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportRequest {
+    #[serde(default = "default_export_format")]
+    pub format: String,
+}
+
+fn default_export_format() -> String {
+    "goo".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,8 +129,53 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/triangulate", post(triangulate))
         .route("/api/calibration/feedback", post(calibration_feedback))
         .route("/api/network/sdcp/estimate-upload", post(sdcp_estimate_upload))
+        .route("/api/plate", get(get_plate))
+        .route("/api/plate/settings", put(update_plate_settings))
+        .route(
+            "/api/plate/models",
+            post(upload_plate_model).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/plate/models/{id}", delete(delete_plate_model))
+        .route("/api/plate/models/{id}/stl", get(get_plate_model_stl))
+        .route("/api/plate/export", post(export_plate))
         .fallback_service(ServeDir::new(web_dir))
         .with_state(state)
+}
+
+fn map_plate_err(e: PlateError) -> ApiError {
+    match e {
+        PlateError::ModelNotFound(_) => ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "RESOURCE_NOT_FOUND",
+            message: e.to_string(),
+            details: None,
+        },
+        PlateError::Mesh(_) | PlateError::EmptyPlate => ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: e.to_string(),
+            details: None,
+        },
+        PlateError::Engine(EngineError::UnknownPrinter(_))
+        | PlateError::Engine(EngineError::UnknownResin(_)) => ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "RESOURCE_NOT_FOUND",
+            message: e.to_string(),
+            details: None,
+        },
+        PlateError::Engine(EngineError::Validation(_)) => ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: e.to_string(),
+            details: None,
+        },
+        PlateError::Io(_) | PlateError::Json(_) => ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: e.to_string(),
+            details: None,
+        },
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -111,6 +183,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok",
         printers_count: state.engine.db().printers.len(),
         resins_count: state.engine.db().resins.len(),
+        sidecars: sidecar_status(),
     })
 }
 
@@ -124,6 +197,160 @@ async fn list_resins(State(state): State<AppState>) -> Json<ResinsResponse> {
     Json(ResinsResponse {
         resins: state.engine.db().resins.clone(),
     })
+}
+
+async fn get_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
+    let store = state.plate.lock().map_err(|_| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: "plate state lock poisoned".to_string(),
+        details: None,
+    })?;
+    Ok(Json(PlateResponse {
+        plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn update_plate_settings(
+    State(state): State<AppState>,
+    Json(settings): Json<PlateSettings>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let mut store = state.plate.lock().map_err(|_| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: "plate state lock poisoned".to_string(),
+        details: None,
+    })?;
+    store
+        .update_settings(settings, &state.engine)
+        .map_err(map_plate_err)?;
+    Ok(Json(PlateResponse {
+        plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn upload_plate_model(
+    State(state): State<AppState>,
+    Query(query): Query<UploadModelQuery>,
+    body: Bytes,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let raw_name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("model.stl");
+    let clean_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("model.stl")
+        .to_string();
+
+    let mut store = state.plate.lock().map_err(|_| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: "plate state lock poisoned".to_string(),
+        details: None,
+    })?;
+    store
+        .add_model(clean_name, &body, &state.engine)
+        .map_err(map_plate_err)?;
+    Ok(Json(PlateResponse {
+        plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn delete_plate_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let mut store = state.plate.lock().map_err(|_| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: "plate state lock poisoned".to_string(),
+        details: None,
+    })?;
+    store
+        .remove_model(&id, &state.engine)
+        .map_err(map_plate_err)?;
+    Ok(Json(PlateResponse {
+        plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn get_plate_model_stl(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let path = {
+        let store = state.plate.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        store.model_stl_path(&id).map_err(map_plate_err)?
+    };
+    let bytes = std::fs::read(&path).map_err(|e| ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "RESOURCE_NOT_FOUND",
+        message: format!("STL file not found: {e}"),
+        details: None,
+    })?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn export_plate(
+    State(state): State<AppState>,
+    Json(req): Json<ExportRequest>,
+) -> Result<Json<SliceExportReport>, ApiError> {
+    let (stl_paths, layer_height_mm, tri) = {
+        let store = state.plate.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        if store.state.models.is_empty() {
+            return Err(map_plate_err(PlateError::EmptyPlate));
+        }
+        let tri = store.state.last_triangulation.clone().ok_or_else(|| ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: "plate has no computed triangulation profile".to_string(),
+            details: None,
+        })?;
+        let mut paths = Vec::with_capacity(store.state.models.len());
+        for m in &store.state.models {
+            paths.push(store.model_stl_path(&m.id).map_err(map_plate_err)?);
+        }
+        (paths, store.state.settings.layer_height_mm, tri)
+    };
+
+    let report = export_with_sidecars(
+        &stl_paths,
+        &state.exports_dir,
+        &req.format,
+        layer_height_mm,
+        &tri,
+    )
+    .map_err(|e| ApiError {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        code: "SLICER_ERROR",
+        message: e.to_string(),
+        details: None,
+    })?;
+
+    Ok(Json(report))
 }
 
 async fn triangulate(
@@ -174,8 +401,21 @@ async fn calibration_feedback(
     })?;
     let entry = map
         .entry((req.printer_id.clone(), req.resin_id.clone()))
-        .or_insert_with(|| CalibrationState::new(req.printer_id, req.resin_id));
-    Ok(Json(apply_feedback(entry, req.feedback)))
+        .or_insert_with(|| CalibrationState::new(req.printer_id.clone(), req.resin_id.clone()));
+    let adj = apply_feedback(entry, req.feedback);
+
+    // Sync updated k_macchina into persistent plate settings if matching printer/resin.
+    if let Ok(mut store) = state.plate.lock() {
+        if store.state.settings.printer_id == req.printer_id
+            && store.state.settings.resin_id == req.resin_id
+        {
+            store.state.settings.k_macchina = adj.updated_k_macchina;
+            let _ = store.recompute_all(&state.engine);
+            let _ = store.save();
+        }
+    }
+
+    Ok(Json(adj))
 }
 
 async fn sdcp_estimate_upload(

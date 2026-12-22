@@ -1,0 +1,373 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::core::engine::{EngineError, TriangulationEngine};
+use crate::core::mesh::{Mesh, MeshAnalysis, MeshError};
+use crate::core::models::{MeshMetrics, TriangulationRequest, TriangulationResult};
+use crate::core::orient::find_best_orientation;
+use crate::core::supports::{generate_supports, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM};
+
+#[derive(Debug, Error)]
+pub enum PlateError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Mesh(#[from] MeshError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    #[error("model '{0}' not found on plate")]
+    ModelNotFound(String),
+    #[error("plate has no models to export")]
+    EmptyPlate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlateModel {
+    pub id: String,
+    pub name: String,
+    pub stl_filename: String,
+    pub offset_x_mm: f64,
+    pub offset_y_mm: f64,
+    pub rx_deg: f64,
+    pub ry_deg: f64,
+    pub z_lift_mm: f64,
+    pub baseline_max_area_mm2: f64,
+    pub baseline_overhang_area_mm2: f64,
+    pub analysis: MeshAnalysis,
+    pub supports: Option<GeneratedSupports>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlateSettings {
+    pub printer_id: String,
+    pub resin_id: String,
+    pub ambient_temp_c: f64,
+    pub layer_height_mm: f64,
+    pub k_macchina: f64,
+    pub vat_preheated: bool,
+    pub auto_orient: bool,
+    pub auto_supports: bool,
+}
+
+impl Default for PlateSettings {
+    fn default() -> Self {
+        Self {
+            printer_id: "elegoo_saturn_4_ultra_16k".to_string(),
+            resin_id: "anycubic_water_wash_abs_like_3_0".to_string(),
+            ambient_temp_c: 22.0,
+            layer_height_mm: 0.05,
+            k_macchina: 1.0,
+            vat_preheated: false,
+            auto_orient: true,
+            auto_supports: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlateState {
+    pub next_seq: u64,
+    pub settings: PlateSettings,
+    pub models: Vec<PlateModel>,
+    pub last_triangulation: Option<TriangulationResult>,
+}
+
+impl Default for PlateState {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            settings: PlateSettings::default(),
+            models: Vec::new(),
+            last_triangulation: None,
+        }
+    }
+}
+
+pub struct PlateStore {
+    state_path: PathBuf,
+    uploads_dir: PathBuf,
+    pub state: PlateState,
+}
+
+impl PlateStore {
+    pub fn load(data_dir: impl AsRef<Path>) -> Result<Self, PlateError> {
+        let dir = data_dir.as_ref();
+        let uploads_dir = dir.join("uploads");
+        fs::create_dir_all(&uploads_dir)?;
+        let state_path = dir.join("plate_state.json");
+        let state = if state_path.exists() {
+            let raw = fs::read_to_string(&state_path)?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        } else {
+            PlateState::default()
+        };
+        Ok(Self {
+            state_path,
+            uploads_dir,
+            state,
+        })
+    }
+
+    pub fn save(&self) -> Result<(), PlateError> {
+        let raw = serde_json::to_string_pretty(&self.state)?;
+        fs::write(&self.state_path, raw)?;
+        Ok(())
+    }
+
+    pub fn model_stl_path(&self, id: &str) -> Result<PathBuf, PlateError> {
+        let model = self
+            .state
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| PlateError::ModelNotFound(id.to_string()))?;
+        Ok(self.uploads_dir.join(&model.stl_filename))
+    }
+
+    pub fn raw_stl_path(&self, filename: &str) -> PathBuf {
+        self.uploads_dir.join(format!("raw_{filename}"))
+    }
+
+    pub fn add_model(
+        &mut self,
+        name: String,
+        stl_bytes: &[u8],
+        engine: &TriangulationEngine,
+    ) -> Result<PlateModel, PlateError> {
+        let raw_mesh = Mesh::from_stl_bytes(stl_bytes)?;
+        let id = format!("model_{}", self.state.next_seq);
+        self.state.next_seq += 1;
+        let stl_filename = format!("{id}.stl");
+
+        // Save original raw mesh so toggling auto_orient can recompute cleanly.
+        fs::write(self.raw_stl_path(&stl_filename), stl_bytes)?;
+
+        let crit_angle = if !self.state.models.is_empty() { 36.0 } else { 38.0 };
+        let (rx_deg, ry_deg, analysis, base_area, base_overhang) = if self.state.settings.auto_orient {
+            let orient = find_best_orientation(&raw_mesh, crit_angle);
+            (
+                orient.rx_deg,
+                orient.ry_deg,
+                orient.analysis,
+                orient.baseline_max_area_mm2,
+                orient.baseline_overhang_area_mm2,
+            )
+        } else {
+            let m = raw_mesh.oriented(0.0, 0.0, 0.0);
+            let a = m.analyze(crit_angle);
+            (0.0, 0.0, a.clone(), a.max_area_mm2, a.overhang_area_mm2)
+        };
+
+        let z_lift = if self.state.settings.auto_supports {
+            DEFAULT_RAFT_CLEARANCE_MM
+        } else {
+            0.0
+        };
+        let oriented_mesh = raw_mesh.oriented(rx_deg, ry_deg, z_lift);
+        fs::write(
+            self.uploads_dir.join(&stl_filename),
+            oriented_mesh.to_binary_stl(),
+        )?;
+
+        let model = PlateModel {
+            id,
+            name,
+            stl_filename,
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+            rx_deg,
+            ry_deg,
+            z_lift_mm: z_lift,
+            baseline_max_area_mm2: base_area,
+            baseline_overhang_area_mm2: base_overhang,
+            analysis,
+            supports: None,
+        };
+        self.state.models.push(model);
+        self.auto_arrange(engine)?;
+        self.recompute_all(engine)?;
+        self.save()?;
+        Ok(self.state.models.last().cloned().expect("just pushed"))
+    }
+
+    pub fn remove_model(&mut self, id: &str, engine: &TriangulationEngine) -> Result<(), PlateError> {
+        let idx = self
+            .state
+            .models
+            .iter()
+            .position(|m| m.id == id)
+            .ok_or_else(|| PlateError::ModelNotFound(id.to_string()))?;
+        let removed = self.state.models.remove(idx);
+        let _ = fs::remove_file(self.uploads_dir.join(&removed.stl_filename));
+        let _ = fs::remove_file(self.raw_stl_path(&removed.stl_filename));
+        self.auto_arrange(engine)?;
+        self.recompute_all(engine)?;
+        self.save()?;
+        Ok(())
+    }
+
+    pub fn update_settings(
+        &mut self,
+        settings: PlateSettings,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        self.state.settings = settings;
+        self.auto_arrange(engine)?;
+        self.recompute_all(engine)?;
+        self.save()?;
+        Ok(())
+    }
+
+    /// Packs models cleanly along a centered grid on the active printer build plate.
+    fn auto_arrange(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
+        let count = self.state.models.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 {
+            self.state.models[0].offset_x_mm = 0.0;
+            self.state.models[0].offset_y_mm = 0.0;
+            return Ok(());
+        }
+        let Some(printer) = engine.db().find_printer(&self.state.settings.printer_id) else {
+            return Ok(());
+        };
+        let cols = (count as f64).sqrt().ceil() as usize;
+        let rows = (count as f64 / cols as f64).ceil() as usize;
+        let spacing_x = (printer.build_volume_mm.x * 0.72) / cols.max(1) as f64;
+        let spacing_y = (printer.build_volume_mm.y * 0.72) / rows.max(1) as f64;
+
+        for (i, m) in self.state.models.iter_mut().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            m.offset_x_mm = round2((c as f64 - (cols - 1) as f64 * 0.5) * spacing_x);
+            m.offset_y_mm = round2((r as f64 - (rows - 1) as f64 * 0.5) * spacing_y);
+        }
+        Ok(())
+    }
+
+    /// Re-orients (when auto_orient is on), re-runs physics triangulation across the full plate,
+    /// and regenerates 3D supports (when auto_supports is on).
+    pub fn recompute_all(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
+        if self.state.models.is_empty() {
+            self.state.last_triangulation = None;
+            return Ok(());
+        }
+
+        let is_multi_plate = self.state.models.len() > 1;
+        let crit_angle = if is_multi_plate { 36.0 } else { 38.0 };
+        let z_lift = if self.state.settings.auto_supports {
+            DEFAULT_RAFT_CLEARANCE_MM
+        } else {
+            0.0
+        };
+
+        let uploads_dir = self.uploads_dir.clone();
+        let mut loaded_meshes: Vec<(usize, Mesh)> = Vec::with_capacity(self.state.models.len());
+
+        for (idx, m) in self.state.models.iter_mut().enumerate() {
+            let raw_path = uploads_dir.join(format!("raw_{}", m.stl_filename));
+            if !raw_path.exists() {
+                continue;
+            }
+            let bytes = fs::read(&raw_path)?;
+            let raw_mesh = Mesh::from_stl_bytes(&bytes)?;
+            let (rx, ry, analysis, base_area, base_overhang) = if self.state.settings.auto_orient {
+                let o = find_best_orientation(&raw_mesh, crit_angle);
+                (
+                    o.rx_deg,
+                    o.ry_deg,
+                    o.analysis,
+                    o.baseline_max_area_mm2,
+                    o.baseline_overhang_area_mm2,
+                )
+            } else {
+                let flat = raw_mesh.oriented(0.0, 0.0, 0.0);
+                let a = flat.analyze(crit_angle);
+                (0.0, 0.0, a.clone(), a.max_area_mm2, a.overhang_area_mm2)
+            };
+
+            let oriented = raw_mesh.oriented(rx, ry, z_lift);
+            fs::write(uploads_dir.join(&m.stl_filename), oriented.to_binary_stl())?;
+
+            m.rx_deg = rx;
+            m.ry_deg = ry;
+            m.z_lift_mm = z_lift;
+            m.baseline_max_area_mm2 = base_area;
+            m.baseline_overhang_area_mm2 = base_overhang;
+            m.analysis = analysis;
+            loaded_meshes.push((idx, raw_mesh.oriented(rx, ry, 0.0)));
+        }
+
+        let Some(printer) = engine.db().find_printer(&self.state.settings.printer_id) else {
+            return Err(PlateError::Engine(EngineError::UnknownPrinter(
+                self.state.settings.printer_id.clone(),
+            )));
+        };
+        let plate_area = printer.build_volume_mm.x * printer.build_volume_mm.y;
+
+        let total_volume_cm3: f64 = self
+            .state
+            .models
+            .iter()
+            .map(|m| m.analysis.volume_cm3)
+            .sum::<f64>()
+            .max(0.01);
+        let total_area_mm2: f64 = self
+            .state
+            .models
+            .iter()
+            .map(|m| m.analysis.max_area_mm2)
+            .sum::<f64>()
+            .clamp(1.0, plate_area);
+        let max_height_mm: f64 = self
+            .state
+            .models
+            .iter()
+            .map(|m| m.analysis.height_mm + m.z_lift_mm)
+            .fold(0.0_f64, f64::max)
+            .clamp(0.1, printer.build_volume_mm.z);
+
+        let req = TriangulationRequest {
+            printer_id: self.state.settings.printer_id.clone(),
+            resin_id: self.state.settings.resin_id.clone(),
+            ambient_temp_c: self.state.settings.ambient_temp_c,
+            layer_height_mm: self.state.settings.layer_height_mm,
+            k_macchina: self.state.settings.k_macchina,
+            pigment_factor: None,
+            vat_preheated: self.state.settings.vat_preheated,
+            mesh: MeshMetrics {
+                volume_cm3: round2(total_volume_cm3),
+                max_area_mm2: round2(total_area_mm2),
+                height_mm: round2(max_height_mm),
+                is_multi_plate,
+                has_enclosed_cavities: false,
+            },
+        };
+
+        let result = engine.triangulate(&req)?;
+        let support_preset = result.supports.clone();
+
+        for m in &mut self.state.models {
+            m.supports = None;
+        }
+        if self.state.settings.auto_supports {
+            for (idx, floor_mesh) in loaded_meshes {
+                let sup = generate_supports(&floor_mesh, &support_preset, DEFAULT_RAFT_CLEARANCE_MM);
+                self.state.models[idx].supports = Some(sup);
+            }
+        }
+
+        self.state.last_triangulation = Some(result);
+        Ok(())
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}

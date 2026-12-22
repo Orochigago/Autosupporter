@@ -1,5 +1,10 @@
 pub mod calibration;
 pub mod db;
 pub mod engine;
+pub mod mesh;
 pub mod models;
+pub mod orient;
+pub mod plate;
+pub mod slicer;
+pub mod supports;
 pub mod validators;
