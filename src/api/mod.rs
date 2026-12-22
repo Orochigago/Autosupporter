@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeDir;
@@ -14,7 +14,7 @@ use tower_http::services::ServeDir;
 use crate::core::calibration::{apply_feedback, CalibrationAdjustment, CalibrationState, PrintFeedback};
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, TriangulationResult};
-use crate::core::plate::{PlateError, PlateSettings, PlateState, PlateStore};
+use crate::core::plate::{ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore};
 use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
@@ -133,10 +133,13 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/plate/settings", put(update_plate_settings))
         .route(
             "/api/plate/models",
-            post(upload_plate_model).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            post(upload_plate_model).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
         .route("/api/plate/models/{id}", delete(delete_plate_model))
+        .route("/api/plate/models/{id}", patch(patch_plate_model))
+        .route("/api/plate/models/{id}/duplicate", post(duplicate_plate_model))
         .route("/api/plate/models/{id}/stl", get(get_plate_model_stl))
+        .route("/api/plate/arrange", post(arrange_plate))
         .route("/api/plate/export", post(export_plate))
         .fallback_service(ServeDir::new(web_dir))
         .with_state(state)
@@ -248,15 +251,107 @@ async fn upload_plate_model(
         .unwrap_or("model.stl")
         .to_string();
 
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let mut store = plate_arc.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        store
+            .add_model(clean_name, &body, &engine_arc)
+            .map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("background mesh task failed: {e}"),
+        details: None,
+    })??;
+
+    Ok(Json(PlateResponse {
+        plate: plate_state,
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn patch_plate_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<ModelTransformPatch>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let mut store = plate_arc.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        store
+            .transform_model(&id, patch, &engine_arc)
+            .map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("background transform task failed: {e}"),
+        details: None,
+    })??;
+
+    Ok(Json(PlateResponse {
+        plate: plate_state,
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn duplicate_plate_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let mut store = plate_arc.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        store
+            .duplicate_model(&id, &engine_arc)
+            .map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("background duplicate task failed: {e}"),
+        details: None,
+    })??;
+
+    Ok(Json(PlateResponse {
+        plate: plate_state,
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn arrange_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
     let mut store = state.plate.lock().map_err(|_| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         code: "INTERNAL_ERROR",
         message: "plate state lock poisoned".to_string(),
         details: None,
     })?;
-    store
-        .add_model(clean_name, &body, &state.engine)
-        .map_err(map_plate_err)?;
+    store.arrange_plate(&state.engine).map_err(map_plate_err)?;
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
         sidecars: sidecar_status(),

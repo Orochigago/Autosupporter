@@ -159,6 +159,51 @@ async fn plate_upload_orient_support_and_delete_flow() {
     let stl_bytes = stl_res.into_body().collect().await.unwrap().to_bytes();
     assert!(stl_bytes.len() > 84);
 
+    // Move + scale + rotate model
+    let patch_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/plate/models/{model_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"offset_x_mm":25.0,"offset_y_mm":-15.0,"scale":1.5,"rz_deg":45.0,"mirror_x":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_res.status(), StatusCode::OK);
+    let patch_json: serde_json::Value =
+        serde_json::from_slice(&patch_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let patched = &patch_json["plate"]["models"][0];
+    assert_eq!(patched["offset_x_mm"], 25.0);
+    assert_eq!(patched["offset_y_mm"], -15.0);
+    assert_eq!(patched["scale"], 1.5);
+    assert_eq!(patched["mirror_x"], true);
+
+    // Duplicate model -> should switch plate to multi_plate_mode
+    let dup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/plate/models/{model_id}/duplicate"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::OK);
+    let dup_json: serde_json::Value =
+        serde_json::from_slice(&dup_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_json["plate"]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        dup_json["plate"]["last_triangulation"]["peel_thermal"]["multi_plate_mode"],
+        true
+    );
+
     let del_res = app
         .oneshot(
             Request::builder()
@@ -172,5 +217,5 @@ async fn plate_upload_orient_support_and_delete_flow() {
     assert_eq!(del_res.status(), StatusCode::OK);
     let del_payload: serde_json::Value =
         serde_json::from_slice(&del_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(del_payload["plate"]["models"].as_array().unwrap().is_empty());
+    assert_eq!(del_payload["plate"]["models"].as_array().unwrap().len(), 1);
 }

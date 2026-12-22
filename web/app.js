@@ -6,6 +6,10 @@ const state = {
   printers: [],
   resins: [],
   plate: null,
+  selectedId: null,
+  tool: "orbit", // "orbit" | "move"
+  modelGroups: new Map(), // modelId -> { group, partMesh }
+  dragging: null,
 };
 
 const els = {
@@ -27,8 +31,23 @@ const els = {
   exportBtn: document.getElementById("export-btn"),
   viewport: document.getElementById("viewport"),
   plateDims: document.getElementById("plate-dims"),
+  hudHint: document.getElementById("hud-hint"),
   emptyHint: document.getElementById("empty-hint"),
+  toolOrbit: document.getElementById("tool-orbit"),
+  toolMove: document.getElementById("tool-move"),
+  arrangeBtn: document.getElementById("arrange-btn"),
   resetCamBtn: document.getElementById("reset-cam-btn"),
+  transformBar: document.getElementById("transform-bar"),
+  selModelName: document.getElementById("sel-model-name"),
+  selOrientBtn: document.getElementById("sel-orient-btn"),
+  selMirrorBtn: document.getElementById("sel-mirror-btn"),
+  selDupBtn: document.getElementById("sel-dup-btn"),
+  tX: document.getElementById("t-x"),
+  tY: document.getElementById("t-y"),
+  tRx: document.getElementById("t-rx"),
+  tRy: document.getElementById("t-ry"),
+  tRz: document.getElementById("t-rz"),
+  tScale: document.getElementById("t-scale"),
   advToggle: document.getElementById("advanced-toggle"),
   advClose: document.getElementById("advanced-close"),
   advDrawer: document.getElementById("advanced-drawer"),
@@ -52,7 +71,7 @@ const els = {
   sdcpOutput: document.getElementById("sdcp-output"),
 };
 
-// Three.js scene setup (Z-up converted cleanly to Three.js Y-up: printer X->X, Y->-Z, Z->Y).
+// Three.js scene setup (Z-up STL mapped to Y-up Three.js: X->X, Y->-Z, Z->Y).
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x111214);
 
@@ -66,8 +85,7 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.495;
 
-const hemiLight = new THREE.HemisphereLight(0xf2f3f5, 0x26292e, 0.85);
-scene.add(hemiLight);
+scene.add(new THREE.HemisphereLight(0xf2f3f5, 0x26292e, 0.85));
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
 keyLight.position.set(160, 260, 180);
 scene.add(keyLight);
@@ -80,6 +98,31 @@ const modelsGroup = new THREE.Group();
 scene.add(plateGroup, modelsGroup);
 
 const stlLoader = new STLLoader();
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+const partMatDefault = new THREE.MeshStandardMaterial({
+  color: 0x9aa3b2,
+  roughness: 0.42,
+  metalness: 0.18,
+});
+const partMatSelected = new THREE.MeshStandardMaterial({
+  color: 0xd8dee9,
+  emissive: 0x3a2906,
+  roughness: 0.38,
+  metalness: 0.2,
+});
+const supportMat = new THREE.MeshStandardMaterial({
+  color: 0xe5a00d,
+  roughness: 0.5,
+  metalness: 0.1,
+});
+const raftMat = new THREE.MeshStandardMaterial({
+  color: 0x3c4149,
+  roughness: 0.75,
+  metalness: 0.15,
+});
 
 function resizeRenderer() {
   const w = els.viewport.clientWidth || 640;
@@ -105,26 +148,24 @@ function drawBuildPlate(printer) {
   const { x, y, z } = printer.build_volume_mm;
   els.plateDims.textContent = `${x.toFixed(1)} × ${y.toFixed(1)} × ${z.toFixed(0)} mm`;
 
-  // Solid dark anodized plate slab
-  const slabGeo = new THREE.BoxGeometry(x, 2, y);
-  const slabMat = new THREE.MeshStandardMaterial({
-    color: 0x1c1f24,
-    roughness: 0.7,
-    metalness: 0.35,
-  });
-  const slab = new THREE.Mesh(slabGeo, slabMat);
+  const slab = new THREE.Mesh(
+    new THREE.BoxGeometry(x, 2, y),
+    new THREE.MeshStandardMaterial({ color: 0x1c1f24, roughness: 0.7, metalness: 0.35 }),
+  );
   slab.position.set(0, -1, 0);
   plateGroup.add(slab);
 
-  // Clean grid matching printer XY dimensions
-  const grid = new THREE.GridHelper(Math.max(x, y), Math.round(Math.max(x, y) / 10), 0x3b4048, 0x25282e);
+  const grid = new THREE.GridHelper(
+    Math.max(x, y),
+    Math.round(Math.max(x, y) / 10),
+    0x3b4048,
+    0x25282e,
+  );
   grid.position.y = 0.05;
   grid.scale.set(x / Math.max(x, y), 1, y / Math.max(x, y));
   plateGroup.add(grid);
 
-  // Subtle build volume wireframe outline
-  const volGeo = new THREE.BoxGeometry(x, z, y);
-  const edges = new THREE.EdgesGeometry(volGeo);
+  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(x, z, y));
   const line = new THREE.LineSegments(
     edges,
     new THREE.LineBasicMaterial({ color: 0x2d3138, transparent: true, opacity: 0.7 }),
@@ -133,35 +174,72 @@ function drawBuildPlate(printer) {
   plateGroup.add(line);
 }
 
+function setTool(tool) {
+  state.tool = tool;
+  els.toolOrbit.classList.toggle("active", tool === "orbit");
+  els.toolMove.classList.toggle("active", tool === "move");
+  els.hudHint.textContent =
+    tool === "move"
+      ? "Trascina un modello sul piatto per spostarlo"
+      : "Clicca un modello per selezionarlo";
+}
+
+function updateSelectionVisuals() {
+  for (const [id, entry] of state.modelGroups.entries()) {
+    entry.partMesh.material = id === state.selectedId ? partMatSelected : partMatDefault;
+  }
+  for (const li of els.modelsList.querySelectorAll(".model-item")) {
+    li.classList.toggle("selected", li.dataset.id === state.selectedId);
+  }
+  const m = state.plate?.models?.find((item) => item.id === state.selectedId);
+  if (!m) {
+    els.transformBar.hidden = true;
+    return;
+  }
+  els.transformBar.hidden = false;
+  els.selModelName.textContent = m.name;
+  els.tX.value = m.offset_x_mm.toFixed(1);
+  els.tY.value = m.offset_y_mm.toFixed(1);
+  els.tRx.value = m.rx_deg.toFixed(0);
+  els.tRy.value = m.ry_deg.toFixed(0);
+  els.tRz.value = (m.rz_deg ?? 0).toFixed(0);
+  els.tScale.value = Math.round((m.scale ?? 1) * 100);
+}
+
+function selectModel(id) {
+  state.selectedId = id;
+  updateSelectionVisuals();
+}
+
 async function syncModels3D(models) {
   modelsGroup.clear();
+  state.modelGroups.clear();
   els.emptyHint.hidden = models.length > 0;
 
-  const partMat = new THREE.MeshStandardMaterial({
-    color: 0x9aa3b2,
-    roughness: 0.42,
-    metalness: 0.18,
-  });
-  const supportMat = new THREE.MeshStandardMaterial({
-    color: 0xe5a00d,
-    roughness: 0.5,
-    metalness: 0.1,
-  });
-  const raftMat = new THREE.MeshStandardMaterial({
-    color: 0x3c4149,
-    roughness: 0.75,
-    metalness: 0.15,
-  });
+  if (state.selectedId && !models.some((m) => m.id === state.selectedId)) {
+    state.selectedId = models[0]?.id ?? null;
+  } else if (!state.selectedId && models.length > 0) {
+    state.selectedId = models[0].id;
+  }
 
   for (const m of models) {
     try {
-      const geo = await stlLoader.loadAsync(`/api/plate/models/${encodeURIComponent(m.id)}/stl?v=${Date.now()}`);
+      const geo = await stlLoader.loadAsync(
+        `/api/plate/models/${encodeURIComponent(m.id)}/stl?v=${Date.now()}`,
+      );
       geo.computeVertexNormals();
-      // Convert Z-up STL to Three.js Y-up
       geo.rotateX(-Math.PI / 2);
-      const mesh = new THREE.Mesh(geo, partMat);
-      mesh.position.set(m.offset_x_mm, 0, -m.offset_y_mm);
-      modelsGroup.add(mesh);
+
+      const group = new THREE.Group();
+      group.position.set(m.offset_x_mm, 0, -m.offset_y_mm);
+      group.userData.modelId = m.id;
+
+      const partMesh = new THREE.Mesh(
+        geo,
+        m.id === state.selectedId ? partMatSelected : partMatDefault,
+      );
+      partMesh.userData.modelId = m.id;
+      group.add(partMesh);
 
       if (m.supports) {
         const { raft, pillars } = m.supports;
@@ -169,31 +247,95 @@ async function syncModels3D(models) {
         const rd = Math.max(1, raft.max_y - raft.min_y);
         const rcX = 0.5 * (raft.min_x + raft.max_x);
         const rcY = 0.5 * (raft.min_y + raft.max_y);
-        const raftMesh = new THREE.Mesh(
-          new THREE.BoxGeometry(rw, raft.thickness_mm, rd),
-          raftMat,
-        );
-        raftMesh.position.set(m.offset_x_mm + rcX, raft.thickness_mm / 2, -(m.offset_y_mm + rcY));
-        modelsGroup.add(raftMesh);
+        const raftMesh = new THREE.Mesh(new THREE.BoxGeometry(rw, raft.thickness_mm, rd), raftMat);
+        raftMesh.position.set(rcX, raft.thickness_mm / 2, -rcY);
+        raftMesh.userData.modelId = m.id;
+        group.add(raftMesh);
 
         for (const p of pillars) {
           const h = Math.max(0.4, p.z_top - p.z_base);
-          const pillarGeo = new THREE.CylinderGeometry(
-            p.tip_diameter_mm * 0.5,
-            p.shaft_diameter_mm * 0.5,
-            h,
-            6,
+          const pillar = new THREE.Mesh(
+            new THREE.CylinderGeometry(p.tip_diameter_mm * 0.5, p.shaft_diameter_mm * 0.5, h, 6),
+            supportMat,
           );
-          const pillar = new THREE.Mesh(pillarGeo, supportMat);
-          pillar.position.set(m.offset_x_mm + p.x, p.z_base + h / 2, -(m.offset_y_mm + p.y));
-          modelsGroup.add(pillar);
+          pillar.position.set(p.x, p.z_base + h / 2, -p.y);
+          pillar.userData.modelId = m.id;
+          group.add(pillar);
         }
       }
+
+      modelsGroup.add(group);
+      state.modelGroups.set(m.id, { group, partMesh });
     } catch (err) {
       showError(`Errore caricamento 3D (${m.name}): ${err.message}`);
     }
   }
+  updateSelectionVisuals();
 }
+
+function getPointerNDC(event) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+}
+
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  getPointerNDC(e);
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(modelsGroup.children, true);
+  if (hits.length > 0) {
+    const modelId = hits[0].object.userData.modelId;
+    if (modelId) {
+      selectModel(modelId);
+      if (state.tool === "move") {
+        const hitPt = new THREE.Vector3();
+        if (raycaster.ray.intersectPlane(groundPlane, hitPt)) {
+          const entry = state.modelGroups.get(modelId);
+          state.dragging = {
+            modelId,
+            offsetX: entry.group.position.x - hitPt.x,
+            offsetZ: entry.group.position.z - hitPt.z,
+          };
+          controls.enabled = false;
+        }
+      }
+    }
+  }
+});
+
+renderer.domElement.addEventListener("pointermove", (e) => {
+  if (!state.dragging) return;
+  getPointerNDC(e);
+  raycaster.setFromCamera(pointer, camera);
+  const hitPt = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(groundPlane, hitPt)) {
+    const entry = state.modelGroups.get(state.dragging.modelId);
+    if (!entry) return;
+    const printer = state.printers.find((p) => p.id === state.plate?.settings?.printer_id);
+    const halfX = (printer?.build_volume_mm?.x ?? 200) * 0.5;
+    const halfY = (printer?.build_volume_mm?.y ?? 120) * 0.5;
+    const nx = Math.max(-halfX, Math.min(halfX, hitPt.x + state.dragging.offsetX));
+    const nz = Math.max(-halfY, Math.min(halfY, hitPt.z + state.dragging.offsetZ));
+    entry.group.position.x = nx;
+    entry.group.position.z = nz;
+    els.tX.value = nx.toFixed(1);
+    els.tY.value = (-nz).toFixed(1);
+  }
+});
+
+window.addEventListener("pointerup", async () => {
+  if (!state.dragging) return;
+  const { modelId } = state.dragging;
+  state.dragging = null;
+  controls.enabled = true;
+  const entry = state.modelGroups.get(modelId);
+  if (!entry) return;
+  await patchModel(modelId, {
+    offset_x_mm: Number(entry.group.position.x.toFixed(2)),
+    offset_y_mm: Number((-entry.group.position.z).toFixed(2)),
+  });
+});
 
 function animate() {
   requestAnimationFrame(animate);
@@ -203,14 +345,27 @@ function animate() {
 
 async function apiJson(url, options = {}) {
   const res = await fetch(url, options);
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    throw new Error(data?.error?.message || raw || `HTTP ${res.status}`);
+  }
   return data;
 }
 
 function showError(msg) {
   els.sidebarError.textContent = msg;
   els.sidebarError.hidden = !msg;
+}
+
+function showStatus(msg) {
+  els.exportStatus.textContent = msg;
+  els.exportStatus.hidden = !msg;
 }
 
 function renderChart(points, activeLayerMm) {
@@ -244,7 +399,7 @@ function renderChart(points, activeLayerMm) {
   els.chart.innerHTML = `${grid}<path d="${pathD}" fill="none" stroke="#e5a00d" stroke-width="2" />${dots}`;
 }
 
-function renderPlate(resp) {
+function renderPlate(resp, reloadMeshes = true) {
   state.plate = resp.plate;
   const { settings, models, last_triangulation: tri } = resp.plate;
   const sc = resp.sidecars;
@@ -270,6 +425,8 @@ function renderPlate(resp) {
   for (const m of models) {
     const li = document.createElement("li");
     li.className = "model-item";
+    li.dataset.id = m.id;
+    li.addEventListener("click", () => selectModel(m.id));
     const info = document.createElement("div");
     info.className = "model-info";
     const name = document.createElement("span");
@@ -285,7 +442,10 @@ function renderPlate(resp) {
     del.type = "button";
     del.className = "model-del";
     del.textContent = "Rimuovi";
-    del.addEventListener("click", () => deleteModel(m.id));
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteModel(m.id);
+    });
     li.append(info, del);
     els.modelsList.appendChild(li);
   }
@@ -342,7 +502,17 @@ function renderPlate(resp) {
     els.advTableBody.innerHTML = "";
   }
 
-  syncModels3D(models);
+  if (reloadMeshes) {
+    syncModels3D(models);
+  } else {
+    for (const m of models) {
+      const entry = state.modelGroups.get(m.id);
+      if (entry) {
+        entry.group.position.set(m.offset_x_mm, 0, -m.offset_y_mm);
+      }
+    }
+    updateSelectionVisuals();
+  }
 }
 
 async function saveSettings() {
@@ -363,7 +533,7 @@ async function saveSettings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    renderPlate(resp);
+    renderPlate(resp, true);
   } catch (err) {
     showError(err.message);
   }
@@ -371,19 +541,60 @@ async function saveSettings() {
 
 async function uploadFiles(files) {
   showError("");
-  els.exportStatus.hidden = true;
   for (const file of files) {
+    const mb = (file.size / (1024 * 1024)).toFixed(1);
+    showStatus(`Caricamento ${file.name} (${mb} MB)...`);
     try {
-      const buf = await file.arrayBuffer();
       const resp = await apiJson(`/api/plate/models?name=${encodeURIComponent(file.name)}`, {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream" },
-        body: buf,
+        body: file,
       });
-      renderPlate(resp);
+      state.selectedId = resp.plate.models[resp.plate.models.length - 1]?.id ?? null;
+      renderPlate(resp, true);
+      showStatus("");
     } catch (err) {
+      showStatus("");
       showError(`${file.name}: ${err.message}`);
     }
+  }
+}
+
+async function patchModel(id, patch, reloadMeshes = false) {
+  showError("");
+  try {
+    const resp = await apiJson(`/api/plate/models/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    renderPlate(resp, reloadMeshes);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function duplicateSelected() {
+  if (!state.selectedId) return;
+  showError("");
+  try {
+    const resp = await apiJson(`/api/plate/models/${encodeURIComponent(state.selectedId)}/duplicate`, {
+      method: "POST",
+    });
+    state.selectedId = resp.plate.models[resp.plate.models.length - 1]?.id ?? null;
+    renderPlate(resp, true);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function arrangePlate() {
+  showError("");
+  try {
+    const resp = await apiJson("/api/plate/arrange", { method: "POST" });
+    renderPlate(resp, false);
+  } catch (err) {
+    showError(err.message);
   }
 }
 
@@ -391,7 +602,7 @@ async function deleteModel(id) {
   showError("");
   try {
     const resp = await apiJson(`/api/plate/models/${encodeURIComponent(id)}`, { method: "DELETE" });
-    renderPlate(resp);
+    renderPlate(resp, true);
   } catch (err) {
     showError(err.message);
   }
@@ -399,19 +610,20 @@ async function deleteModel(id) {
 
 async function exportPlate() {
   showError("");
-  els.exportStatus.hidden = false;
-  els.exportStatus.textContent = "Slicing in corso con PrusaSlicer CLI...";
+  showStatus("Slicing in corso con PrusaSlicer CLI...");
   try {
     const report = await apiJson("/api/plate/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ format: els.exportFormat.value }),
     });
-    els.exportStatus.textContent = report.uvtools_used
-      ? `Esportato: ${report.output_final_path}`
-      : `Esportato SL1: ${report.output_sl1_path}`;
+    showStatus(
+      report.uvtools_used
+        ? `Esportato: ${report.output_final_path}`
+        : `Esportato SL1: ${report.output_sl1_path}`,
+    );
   } catch (err) {
-    els.exportStatus.hidden = true;
+    showStatus("");
     showError(err.message);
   }
 }
@@ -429,7 +641,7 @@ async function sendFeedback(feedback) {
     });
     els.calNote.textContent = adj.note;
     const plateResp = await apiJson("/api/plate");
-    renderPlate(plateResp);
+    renderPlate(plateResp, false);
   } catch (err) {
     els.calNote.textContent = err.message;
   }
@@ -483,7 +695,7 @@ async function init() {
   resetCamera(activePrinter);
   animate();
 
-  renderPlate(plateResp);
+  renderPlate(plateResp, true);
   await estimateSdcp();
 
   els.printerSelect.addEventListener("change", async () => {
@@ -495,9 +707,40 @@ async function init() {
   els.autoSupports.addEventListener("change", saveSettings);
   els.applyAdvBtn.addEventListener("click", saveSettings);
   els.exportBtn.addEventListener("click", exportPlate);
+  els.toolOrbit.addEventListener("click", () => setTool("orbit"));
+  els.toolMove.addEventListener("click", () => setTool("move"));
+  els.arrangeBtn.addEventListener("click", arrangePlate);
   els.resetCamBtn.addEventListener("click", () => {
     resetCamera(state.printers.find((p) => p.id === els.printerSelect.value));
   });
+
+  // Selected model numeric transforms
+  els.tX.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { offset_x_mm: Number(els.tX.value) }, false);
+  });
+  els.tY.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { offset_y_mm: Number(els.tY.value) }, false);
+  });
+  els.tRx.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { rx_deg: Number(els.tRx.value) }, true);
+  });
+  els.tRy.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { ry_deg: Number(els.tRy.value) }, true);
+  });
+  els.tRz.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { rz_deg: Number(els.tRz.value) }, true);
+  });
+  els.tScale.addEventListener("change", () => {
+    if (state.selectedId) patchModel(state.selectedId, { scale: Number(els.tScale.value) / 100 }, true);
+  });
+  els.selOrientBtn.addEventListener("click", () => {
+    if (state.selectedId) patchModel(state.selectedId, { auto_orient_now: true }, true);
+  });
+  els.selMirrorBtn.addEventListener("click", () => {
+    const m = state.plate?.models?.find((item) => item.id === state.selectedId);
+    if (m) patchModel(m.id, { mirror_x: !m.mirror_x }, true);
+  });
+  els.selDupBtn.addEventListener("click", duplicateSelected);
 
   els.stlInput.addEventListener("change", (e) => {
     if (e.target.files?.length) uploadFiles(e.target.files);

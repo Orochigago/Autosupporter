@@ -54,15 +54,26 @@ impl Vec3 {
         }
     }
 
-    pub fn rotate_xy(self, rx_rad: f64, ry_rad: f64) -> Self {
+    pub fn rotate_xyz(self, rx_rad: f64, ry_rad: f64, rz_rad: f64) -> Self {
         let (sx, cx) = rx_rad.sin_cos();
         let (sy, cy) = ry_rad.sin_cos();
-        // Rotate around X then Y.
+        let (sz, cz) = rz_rad.sin_cos();
+        // Rotate X -> Y -> Z
         let y1 = self.y * cx - self.z * sx;
         let z1 = self.y * sx + self.z * cx;
         let x2 = self.x * cy + z1 * sy;
         let z2 = -self.x * sy + z1 * cy;
-        Self::new(x2, y1, z2)
+        let x3 = x2 * cz - y1 * sz;
+        let y3 = x2 * sz + y1 * cz;
+        Self::new(x3, y3, z2)
+    }
+
+    pub fn scale(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    pub fn mirror_x(self) -> Self {
+        Self::new(-self.x, self.y, self.z)
     }
 }
 
@@ -90,11 +101,28 @@ impl Triangle {
         )
     }
 
-    pub fn rotate_xy(self, rx_rad: f64, ry_rad: f64) -> Self {
+    pub fn rotate_xyz(self, rx_rad: f64, ry_rad: f64, rz_rad: f64) -> Self {
         Self {
-            a: self.a.rotate_xy(rx_rad, ry_rad),
-            b: self.b.rotate_xy(rx_rad, ry_rad),
-            c: self.c.rotate_xy(rx_rad, ry_rad),
+            a: self.a.rotate_xyz(rx_rad, ry_rad, rz_rad),
+            b: self.b.rotate_xyz(rx_rad, ry_rad, rz_rad),
+            c: self.c.rotate_xyz(rx_rad, ry_rad, rz_rad),
+        }
+    }
+
+    pub fn scale(self, s: f64) -> Self {
+        Self {
+            a: self.a.scale(s),
+            b: self.b.scale(s),
+            c: self.c.scale(s),
+        }
+    }
+
+    pub fn mirror_x(self) -> Self {
+        // Flip winding order when mirroring so outward normals stay valid.
+        Self {
+            a: self.a.mirror_x(),
+            b: self.c.mirror_x(),
+            c: self.b.mirror_x(),
         }
     }
 
@@ -244,12 +272,30 @@ impl Mesh {
         }
     }
 
-    /// Rotates around X/Y (degrees), centers XY at origin, and rests min.z at `z_floor`.
-    pub fn oriented(&self, rx_deg: f64, ry_deg: f64, z_floor: f64) -> Self {
+    /// Applies scale, optional X-mirror, XYZ rotation (degrees), centers XY at origin, and rests min.z at `z_floor`.
+    pub fn transformed(
+        &self,
+        scale: f64,
+        mirror_x: bool,
+        rx_deg: f64,
+        ry_deg: f64,
+        rz_deg: f64,
+        z_floor: f64,
+    ) -> Self {
+        let s = if scale.is_finite() && scale > 0.01 { scale } else { 1.0 };
         let rx = rx_deg.to_radians();
         let ry = ry_deg.to_radians();
-        let rotated: Vec<Triangle> = self.triangles.iter().map(|t| t.rotate_xy(rx, ry)).collect();
-        let tmp = Mesh { triangles: rotated };
+        let rz = rz_deg.to_radians();
+        let transformed: Vec<Triangle> = self
+            .triangles
+            .iter()
+            .map(|t| {
+                let t = if (s - 1.0).abs() > 1e-6 { t.scale(s) } else { *t };
+                let t = if mirror_x { t.mirror_x() } else { t };
+                t.rotate_xyz(rx, ry, rz)
+            })
+            .collect();
+        let tmp = Mesh { triangles: transformed };
         let b = tmp.bounds();
         let dx = -0.5 * (b.min.x + b.max.x);
         let dy = -0.5 * (b.min.y + b.max.y);
@@ -261,6 +307,26 @@ impl Mesh {
                 .map(|t| t.translate(dx, dy, dz))
                 .collect(),
         }
+    }
+
+    /// Rotates around X/Y (degrees), centers XY at origin, and rests min.z at `z_floor`.
+    pub fn oriented(&self, rx_deg: f64, ry_deg: f64, z_floor: f64) -> Self {
+        self.transformed(1.0, false, rx_deg, ry_deg, 0.0, z_floor)
+    }
+
+    /// Returns a lightweight strided copy capped at `max_tris` for fast orientation search on huge sculpts.
+    pub fn decimated_for_search(&self, max_tris: usize) -> Self {
+        if self.triangles.len() <= max_tris || max_tris == 0 {
+            return self.clone();
+        }
+        let step = self.triangles.len() / max_tris;
+        let sampled = self
+            .triangles
+            .iter()
+            .step_by(step.max(1))
+            .copied()
+            .collect();
+        Self { triangles: sampled }
     }
 
     pub fn analyze(&self, critical_overhang_angle_deg: f64) -> MeshAnalysis {
@@ -286,16 +352,35 @@ impl Mesh {
         }
         let volume_cm3 = (signed_vol_mm3.abs() / 1000.0).max(0.001);
 
-        // Approximate peak cross-section area across sampled Z slices using exact polygon shoelace.
-        let slices = 40usize;
+        // Approximate peak cross-section area across sampled Z slices.
+        // For high-poly sculpted meshes (> 30k tris), use 20 slices on a single-pass bucketed check.
+        let slices = if self.triangles.len() > 30_000 { 20usize } else { 40usize };
+        let mut slice_sums = vec![0.0_f64; slices];
+        let dz_inv = slices as f64 / height_mm;
+
+        for t in &self.triangles {
+            let z_min = t.a.z.min(t.b.z).min(t.c.z);
+            let z_max = t.a.z.max(t.b.z).max(t.c.z);
+            let i_start = (((z_min - bounds.min.z) * dz_inv).floor() as isize).clamp(1, slices as isize - 1) as usize;
+            let i_end = (((z_max - bounds.min.z) * dz_inv).ceil() as isize).clamp(1, slices as isize - 1) as usize;
+            let n = t.normal();
+            let tx = -n.y;
+            let ty = n.x;
+            for (i, slot) in slice_sums.iter_mut().enumerate().take(i_end + 1).skip(i_start) {
+                let z = bounds.min.z + (height_mm * i as f64) / slices as f64;
+                if let Some(contrib) = triangle_slice_shoelace(t, n, tx, ty, z) {
+                    *slot += contrib;
+                }
+            }
+        }
+
         let mut max_area_mm2 = 0.0;
         let mut max_area_z_mm = bounds.min.z;
-        for i in 1..slices {
-            let z = bounds.min.z + (height_mm * i as f64) / slices as f64;
-            let area = slice_area_at_z(&self.triangles, z);
+        for (i, sum) in slice_sums.iter().enumerate().skip(1) {
+            let area = (0.5 * sum).abs();
             if area > max_area_mm2 {
                 max_area_mm2 = area;
-                max_area_z_mm = z;
+                max_area_z_mm = bounds.min.z + (height_mm * i as f64) / slices as f64;
             }
         }
         if max_area_mm2 < 1e-3 {
@@ -317,37 +402,31 @@ impl Mesh {
     }
 }
 
-/// Computes signed area of triangle-plane intersections at Z via 2D shoelace projection of directed segments.
-fn slice_area_at_z(triangles: &[Triangle], z: f64) -> f64 {
-    let mut sum = 0.0;
-    for t in triangles {
-        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(2);
-        let edges = [(t.a, t.b), (t.b, t.c), (t.c, t.a)];
-        for (p0, p1) in edges {
-            let d0 = p0.z - z;
-            let d1 = p1.z - z;
-            if (d0 < 0.0 && d1 >= 0.0) || (d0 >= 0.0 && d1 < 0.0) {
-                let frac = d0 / (d0 - d1);
-                pts.push((p0.x + frac * (p1.x - p0.x), p0.y + frac * (p1.y - p0.y)));
-            }
-        }
-        if pts.len() == 2 {
-            // Orient segment consistently with triangle XY normal so sum over closed loops = 2 * area.
-            let n = t.normal();
-            let (p, q) = if n.z >= 0.0 {
-                (pts[0], pts[1])
-            } else {
-                (pts[1], pts[0])
-            };
-            // Perpendicular edge orientation from horizontal tangent (n.y, -n.x)
-            let tx = -n.y;
-            let ty = n.x;
-            let dot = (q.0 - p.0) * tx + (q.1 - p.1) * ty;
-            let (a, b) = if dot >= 0.0 { (p, q) } else { (q, p) };
-            sum += a.0 * b.1 - b.0 * a.1;
+/// Single-triangle shoelace contribution at plane Z.
+fn triangle_slice_shoelace(t: &Triangle, n: Vec3, tx: f64, ty: f64, z: f64) -> Option<f64> {
+    let mut pts = [(0.0_f64, 0.0_f64); 2];
+    let mut count = 0usize;
+    for (p0, p1) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        let d0 = p0.z - z;
+        let d1 = p1.z - z;
+        if ((d0 < 0.0 && d1 >= 0.0) || (d0 >= 0.0 && d1 < 0.0)) && count < 2 {
+            let frac = d0 / (d0 - d1);
+            pts[count] = (p0.x + frac * (p1.x - p0.x), p0.y + frac * (p1.y - p0.y));
+            count += 1;
         }
     }
-    (0.5 * sum).abs()
+    if count == 2 {
+        let (p, q) = if n.z >= 0.0 {
+            (pts[0], pts[1])
+        } else {
+            (pts[1], pts[0])
+        };
+        let dot = (q.0 - p.0) * tx + (q.1 - p.1) * ty;
+        let (a, b) = if dot >= 0.0 { (p, q) } else { (q, p) };
+        Some(a.0 * b.1 - b.0 * a.1)
+    } else {
+        None
+    }
 }
 
 fn read_vec3_le(bytes: &[u8], off: usize) -> Result<Vec3, MeshError> {

@@ -41,7 +41,8 @@ pub fn generate_supports(
     preset: &SupportPreset,
     z_lift_mm: f64,
 ) -> GeneratedSupports {
-    let lifted = oriented_at_floor.oriented(0.0, 0.0, z_lift_mm);
+    let sampled = oriented_at_floor.decimated_for_search(25_000);
+    let lifted = sampled.oriented(0.0, 0.0, z_lift_mm);
     let bounds = lifted.bounds();
     let nz_threshold = -preset.critical_overhang_angle_deg.to_radians().sin();
     let spacing = if preset.anchor_density == "high" {

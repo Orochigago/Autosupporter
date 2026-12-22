@@ -26,6 +26,10 @@ pub enum PlateError {
     EmptyPlate,
 }
 
+fn default_scale() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlateModel {
     pub id: String,
@@ -35,11 +39,31 @@ pub struct PlateModel {
     pub offset_y_mm: f64,
     pub rx_deg: f64,
     pub ry_deg: f64,
+    #[serde(default)]
+    pub rz_deg: f64,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub mirror_x: bool,
+    #[serde(default)]
+    pub manual_orientation: bool,
     pub z_lift_mm: f64,
     pub baseline_max_area_mm2: f64,
     pub baseline_overhang_area_mm2: f64,
     pub analysis: MeshAnalysis,
     pub supports: Option<GeneratedSupports>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelTransformPatch {
+    pub offset_x_mm: Option<f64>,
+    pub offset_y_mm: Option<f64>,
+    pub rx_deg: Option<f64>,
+    pub ry_deg: Option<f64>,
+    pub rz_deg: Option<f64>,
+    pub scale: Option<f64>,
+    pub mirror_x: Option<bool>,
+    pub auto_orient_now: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,53 +163,35 @@ impl PlateStore {
         stl_bytes: &[u8],
         engine: &TriangulationEngine,
     ) -> Result<PlateModel, PlateError> {
+        // Validate STL bytes up front before persisting.
         let raw_mesh = Mesh::from_stl_bytes(stl_bytes)?;
         let id = format!("model_{}", self.state.next_seq);
         self.state.next_seq += 1;
         let stl_filename = format!("{id}.stl");
 
-        // Save original raw mesh so toggling auto_orient can recompute cleanly.
         fs::write(self.raw_stl_path(&stl_filename), stl_bytes)?;
 
-        let crit_angle = if !self.state.models.is_empty() { 36.0 } else { 38.0 };
-        let (rx_deg, ry_deg, analysis, base_area, base_overhang) = if self.state.settings.auto_orient {
-            let orient = find_best_orientation(&raw_mesh, crit_angle);
-            (
-                orient.rx_deg,
-                orient.ry_deg,
-                orient.analysis,
-                orient.baseline_max_area_mm2,
-                orient.baseline_overhang_area_mm2,
-            )
-        } else {
-            let m = raw_mesh.oriented(0.0, 0.0, 0.0);
-            let a = m.analyze(crit_angle);
-            (0.0, 0.0, a.clone(), a.max_area_mm2, a.overhang_area_mm2)
-        };
-
-        let z_lift = if self.state.settings.auto_supports {
-            DEFAULT_RAFT_CLEARANCE_MM
-        } else {
-            0.0
-        };
-        let oriented_mesh = raw_mesh.oriented(rx_deg, ry_deg, z_lift);
-        fs::write(
-            self.uploads_dir.join(&stl_filename),
-            oriented_mesh.to_binary_stl(),
-        )?;
-
+        let placeholder_analysis = raw_mesh.decimated_for_search(2_000).analyze(38.0);
         let model = PlateModel {
             id,
             name,
             stl_filename,
             offset_x_mm: 0.0,
             offset_y_mm: 0.0,
-            rx_deg,
-            ry_deg,
-            z_lift_mm: z_lift,
-            baseline_max_area_mm2: base_area,
-            baseline_overhang_area_mm2: base_overhang,
-            analysis,
+            rx_deg: 0.0,
+            ry_deg: 0.0,
+            rz_deg: 0.0,
+            scale: 1.0,
+            mirror_x: false,
+            manual_orientation: false,
+            z_lift_mm: if self.state.settings.auto_supports {
+                DEFAULT_RAFT_CLEARANCE_MM
+            } else {
+                0.0
+            },
+            baseline_max_area_mm2: placeholder_analysis.max_area_mm2,
+            baseline_overhang_area_mm2: placeholder_analysis.overhang_area_mm2,
+            analysis: placeholder_analysis,
             supports: None,
         };
         self.state.models.push(model);
@@ -193,6 +199,106 @@ impl PlateStore {
         self.recompute_all(engine)?;
         self.save()?;
         Ok(self.state.models.last().cloned().expect("just pushed"))
+    }
+
+    pub fn transform_model(
+        &mut self,
+        id: &str,
+        patch: ModelTransformPatch,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        let model = self
+            .state
+            .models
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or_else(|| PlateError::ModelNotFound(id.to_string()))?;
+
+        let mut geometry_changed = false;
+        if let Some(x) = patch.offset_x_mm.filter(|v| v.is_finite()) {
+            model.offset_x_mm = round2(x);
+        }
+        if let Some(y) = patch.offset_y_mm.filter(|v| v.is_finite()) {
+            model.offset_y_mm = round2(y);
+        }
+        if let Some(rx) = patch.rx_deg.filter(|v| v.is_finite()) {
+            model.rx_deg = round2(rx);
+            model.manual_orientation = true;
+            geometry_changed = true;
+        }
+        if let Some(ry) = patch.ry_deg.filter(|v| v.is_finite()) {
+            model.ry_deg = round2(ry);
+            model.manual_orientation = true;
+            geometry_changed = true;
+        }
+        if let Some(rz) = patch.rz_deg.filter(|v| v.is_finite()) {
+            model.rz_deg = round2(rz);
+            geometry_changed = true;
+        }
+        if let Some(scale) = patch.scale.filter(|v| v.is_finite() && *v >= 0.1 && *v <= 5.0) {
+            model.scale = round2(scale);
+            geometry_changed = true;
+        }
+        if let Some(mirror) = patch.mirror_x {
+            model.mirror_x = mirror;
+            geometry_changed = true;
+        }
+        if patch.auto_orient_now == Some(true) {
+            model.manual_orientation = false;
+            geometry_changed = true;
+        }
+
+        // Clamp X/Y inside printer build plate bounds so models stay printable.
+        if let Some(printer) = engine.db().find_printer(&self.state.settings.printer_id) {
+            if let Some(m) = self.state.models.iter_mut().find(|m| m.id == id) {
+                let half_x = printer.build_volume_mm.x * 0.5;
+                let half_y = printer.build_volume_mm.y * 0.5;
+                m.offset_x_mm = round2(m.offset_x_mm.clamp(-half_x, half_x));
+                m.offset_y_mm = round2(m.offset_y_mm.clamp(-half_y, half_y));
+            }
+        }
+
+        if geometry_changed {
+            self.recompute_all(engine)?;
+        }
+        self.save()?;
+        Ok(())
+    }
+
+    pub fn duplicate_model(
+        &mut self,
+        id: &str,
+        engine: &TriangulationEngine,
+    ) -> Result<PlateModel, PlateError> {
+        let orig = self
+            .state
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+            .ok_or_else(|| PlateError::ModelNotFound(id.to_string()))?;
+
+        let raw_bytes = fs::read(self.raw_stl_path(&orig.stl_filename))?;
+        let new_id = format!("model_{}", self.state.next_seq);
+        self.state.next_seq += 1;
+        let new_stl = format!("{new_id}.stl");
+        fs::write(self.raw_stl_path(&new_stl), &raw_bytes)?;
+
+        let mut clone = orig;
+        clone.id = new_id;
+        clone.stl_filename = new_stl;
+        clone.name = format!("{} (copia)", clone.name);
+        self.state.models.push(clone);
+        self.auto_arrange(engine)?;
+        self.recompute_all(engine)?;
+        self.save()?;
+        Ok(self.state.models.last().cloned().expect("just pushed"))
+    }
+
+    pub fn arrange_plate(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
+        self.auto_arrange(engine)?;
+        self.save()?;
+        Ok(())
     }
 
     pub fn remove_model(&mut self, id: &str, engine: &TriangulationEngine) -> Result<(), PlateError> {
@@ -216,8 +322,13 @@ impl PlateStore {
         settings: PlateSettings,
         engine: &TriangulationEngine,
     ) -> Result<(), PlateError> {
+        let auto_orient_toggled_on = settings.auto_orient && !self.state.settings.auto_orient;
         self.state.settings = settings;
-        self.auto_arrange(engine)?;
+        if auto_orient_toggled_on {
+            for m in &mut self.state.models {
+                m.manual_orientation = false;
+            }
+        }
         self.recompute_all(engine)?;
         self.save()?;
         Ok(())
@@ -251,8 +362,8 @@ impl PlateStore {
         Ok(())
     }
 
-    /// Re-orients (when auto_orient is on), re-runs physics triangulation across the full plate,
-    /// and regenerates 3D supports (when auto_supports is on).
+    /// Re-orients (when auto_orient is on and not manually overridden), re-runs physics triangulation
+    /// across the full plate, and regenerates 3D supports (when auto_supports is on).
     pub fn recompute_all(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
         if self.state.models.is_empty() {
             self.state.last_triangulation = None;
@@ -277,31 +388,42 @@ impl PlateStore {
             }
             let bytes = fs::read(&raw_path)?;
             let raw_mesh = Mesh::from_stl_bytes(&bytes)?;
-            let (rx, ry, analysis, base_area, base_overhang) = if self.state.settings.auto_orient {
-                let o = find_best_orientation(&raw_mesh, crit_angle);
-                (
-                    o.rx_deg,
-                    o.ry_deg,
-                    o.analysis,
-                    o.baseline_max_area_mm2,
-                    o.baseline_overhang_area_mm2,
-                )
-            } else {
-                let flat = raw_mesh.oriented(0.0, 0.0, 0.0);
-                let a = flat.analyze(crit_angle);
-                (0.0, 0.0, a.clone(), a.max_area_mm2, a.overhang_area_mm2)
-            };
+            let scaled_base = raw_mesh.transformed(m.scale, m.mirror_x, 0.0, 0.0, 0.0, 0.0);
 
-            let oriented = raw_mesh.oriented(rx, ry, z_lift);
-            fs::write(uploads_dir.join(&m.stl_filename), oriented.to_binary_stl())?;
+            let (rx, ry, rz, base_area, base_overhang) =
+                if self.state.settings.auto_orient && !m.manual_orientation {
+                    let o = find_best_orientation(&scaled_base, crit_angle);
+                    (
+                        o.rx_deg,
+                        o.ry_deg,
+                        m.rz_deg,
+                        o.baseline_max_area_mm2,
+                        o.baseline_overhang_area_mm2,
+                    )
+                } else {
+                    let a = scaled_base.decimated_for_search(8_000).analyze(crit_angle);
+                    (
+                        m.rx_deg,
+                        m.ry_deg,
+                        m.rz_deg,
+                        a.max_area_mm2,
+                        a.overhang_area_mm2,
+                    )
+                };
+
+            let floor_mesh = raw_mesh.transformed(m.scale, m.mirror_x, rx, ry, rz, 0.0);
+            let analysis = floor_mesh.analyze(crit_angle);
+            let lifted_mesh = floor_mesh.oriented(0.0, 0.0, z_lift);
+            fs::write(uploads_dir.join(&m.stl_filename), lifted_mesh.to_binary_stl())?;
 
             m.rx_deg = rx;
             m.ry_deg = ry;
+            m.rz_deg = rz;
             m.z_lift_mm = z_lift;
             m.baseline_max_area_mm2 = base_area;
             m.baseline_overhang_area_mm2 = base_overhang;
             m.analysis = analysis;
-            loaded_meshes.push((idx, raw_mesh.oriented(rx, ry, 0.0)));
+            loaded_meshes.push((idx, floor_mesh));
         }
 
         let Some(printer) = engine.db().find_printer(&self.state.settings.printer_id) else {

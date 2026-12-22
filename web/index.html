@@ -99,11 +99,38 @@
 
       <section class="viewport-shell" aria-label="Piatto di stampa 3D">
         <div id="viewport" class="viewport"></div>
+
+        <div class="plate-toolbar" role="toolbar" aria-label="Strumenti piatto">
+          <button id="tool-orbit" type="button" class="tool-btn active" data-tool="orbit">Orbita</button>
+          <button id="tool-move" type="button" class="tool-btn" data-tool="move">Sposta</button>
+          <span class="hud-sep" aria-hidden="true">|</span>
+          <button id="arrange-btn" type="button" class="tool-btn">Auto-disponi</button>
+          <button id="reset-cam-btn" type="button" class="tool-btn">Vista iso</button>
+        </div>
+
+        <div id="transform-bar" class="transform-bar" hidden>
+          <div class="transform-head">
+            <span id="sel-model-name" class="transform-name">--</span>
+            <div class="transform-actions">
+              <button id="sel-orient-btn" type="button" class="hud-btn">Auto-orienta</button>
+              <button id="sel-mirror-btn" type="button" class="hud-btn">Specchia X</button>
+              <button id="sel-dup-btn" type="button" class="hud-btn">Duplica</button>
+            </div>
+          </div>
+          <div class="transform-grid">
+            <label class="t-field"><span>X (mm)</span><input id="t-x" type="number" step="1" /></label>
+            <label class="t-field"><span>Y (mm)</span><input id="t-y" type="number" step="1" /></label>
+            <label class="t-field"><span>RX (°)</span><input id="t-rx" type="number" step="5" /></label>
+            <label class="t-field"><span>RY (°)</span><input id="t-ry" type="number" step="5" /></label>
+            <label class="t-field"><span>RZ (°)</span><input id="t-rz" type="number" step="15" /></label>
+            <label class="t-field"><span>Scala %</span><input id="t-scale" type="number" step="5" min="10" max="500" /></label>
+          </div>
+        </div>
+
         <div class="viewport-hud">
           <span id="plate-dims" class="hud-text">-- × -- × -- mm</span>
           <span class="hud-sep" aria-hidden="true">·</span>
-          <span class="hud-text">Trascina per ruotare, scorri per zoom</span>
-          <button id="reset-cam-btn" type="button" class="hud-btn">Vista iso</button>
+          <span id="hud-hint" class="hud-text">Clicca un modello per selezionarlo</span>
         </div>
         <div id="empty-hint" class="empty-overlay">
           <span>Aggiungi un file STL per visualizzarlo sul piatto</span>
