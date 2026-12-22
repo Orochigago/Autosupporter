@@ -552,6 +552,36 @@ pub fn generate_supports(
             }
         }
 
+        // Tier 4: True 3D dog-leg elbow (elbow offset from trunk) for deep pockets like hat/collar.
+        if routed.is_none() {
+            let necks = find_clear_necks_multi(
+                &collider,
+                pt,
+                model_center,
+                z_base,
+                &[1.0, 0.75, 0.55],
+                0.10,
+                0.16,
+                0.30,
+                12,
+            );
+            for neck in necks {
+                let t = make_tip(neck, SupportClass::Micro, 0.20, 0.06, "micro_sphere", "true_island_micro");
+                if let Some(b) = route_tip_dogleg_3d(
+                    &collider,
+                    &mut trunks,
+                    &t,
+                    tip_idx,
+                    z_base,
+                    preset,
+                    model_center,
+                ) {
+                    routed = Some((t, b));
+                    break;
+                }
+            }
+        }
+
         if let Some((tip, branch)) = routed {
             if tip.class == SupportClass::Anchor {
                 anchor_count += 1;
@@ -1014,7 +1044,7 @@ fn find_clear_necks_multi(
     let mut out = Vec::new();
 
     for &neck_len in neck_lens {
-        for dz in [-0.70, -0.35, -1.0] {
+        for dz in [-0.70, -0.35, -1.0, -0.15] {
             for step in 0..16 {
                 let ang = base_ang + TAU * (step as f64) / 16.0;
                 let dir = Vec3::new(ang.cos(), ang.sin(), dz).normalize();
@@ -1259,6 +1289,149 @@ fn route_tip_collision_free(
         }
     }
 
+    None
+}
+
+/// Tier 4 true 3D dog-leg escape: finds an intermediate `elbow` offset from the trunk
+/// so a tight-pocket island (e.g. under hat/collar) can dodge sideways before descending
+/// at <= 52 deg to a clear external trunk on `VoxelCollider`.
+fn route_tip_dogleg_3d(
+    collider: &VoxelCollider,
+    trunks: &mut Vec<ParentTrunk>,
+    tip: &SupportTip,
+    tip_idx: usize,
+    z_base: f64,
+    preset: &SupportPreset,
+    model_center: Vec3,
+) -> Option<ChildBranch> {
+    let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
+    let branch_diam = 0.55;
+    let branch_clearance = branch_diam * 0.5 + 0.08;
+    let base_upper = 0.90;
+    let trunk_clearance = base_upper * 0.5 * 1.35 + 0.25;
+    let max_tan = 52.0_f64.to_radians().tan();
+    let out_ang = (neck.y - model_center.y).atan2(neck.x - model_center.x);
+
+    for &r_e in &[1.5, 2.5, 3.8, 5.2, 7.0, 9.5] {
+        for &dz_e in &[1.8, 2.8, 4.2, 6.0, 8.5] {
+            if dz_e <= 0.25 || r_e / dz_e > max_tan {
+                continue;
+            }
+            let ez = neck.z - dz_e;
+            if ez < z_base + 1.2 {
+                continue;
+            }
+            for step in 0..16 {
+                let ang = out_ang + TAU * (step as f64) / 16.0;
+                let elbow = Vec3::new(neck.x + r_e * ang.cos(), neck.y + r_e * ang.sin(), ez);
+                if !collider.segment_clears_mesh(elbow, neck, branch_clearance) {
+                    continue;
+                }
+
+                // (a) Direct vertical drop from elbow to build plate
+                if collider.vertical_drop_clear(elbow.x, elbow.y, elbow.z, z_base, trunk_clearance) {
+                    let trunk_id = push_trunk(trunks, elbow.x, elbow.y, elbow.z - 0.5, z_base, preset, false);
+                    return Some(ChildBranch {
+                        tip_index: tip_idx,
+                        trunk_id,
+                        start_x: round2(elbow.x),
+                        start_y: round2(elbow.y),
+                        start_z: round2((elbow.z - 0.5).max(z_base + 0.8)),
+                        mid_x: Some(round2(elbow.x)),
+                        mid_y: Some(round2(elbow.y)),
+                        mid_z: Some(round2(elbow.z)),
+                        end_x: tip.x,
+                        end_y: tip.y,
+                        end_z: tip.z,
+                        diameter_mm: branch_diam,
+                    });
+                }
+
+                // (b) Reuse an existing clear trunk within 12 mm of elbow
+                let j_min = z_base + 1.0;
+                let j_max = elbow.z - 0.8;
+                if j_min <= j_max {
+                    for (idx, tr) in trunks.iter_mut().enumerate() {
+                        if tr.child_count >= 6 {
+                            continue;
+                        }
+                        let dx = elbow.x - tr.top_x;
+                        let dy = elbow.y - tr.top_y;
+                        let horiz = (dx * dx + dy * dy).sqrt();
+                        if horiz > 12.0 {
+                            continue;
+                        }
+                        let junc_z = (elbow.z - (horiz / max_tan).max(1.2)).clamp(j_min, j_max);
+                        let dz = elbow.z - junc_z;
+                        if dz <= 0.25 || horiz / dz > max_tan {
+                            continue;
+                        }
+                        if junc_z > tr.top_z {
+                            let ext_r = tr.upper_diameter_mm * 0.5 * 1.35 + 0.25;
+                            if !collider.vertical_drop_clear(tr.top_x, tr.top_y, junc_z, tr.top_z, ext_r) {
+                                continue;
+                            }
+                        }
+                        let junc = Vec3::new(tr.top_x, tr.top_y, junc_z);
+                        if collider.segment_clears_mesh(junc, elbow, branch_clearance) {
+                            tr.child_count += 1;
+                            tr.top_z = tr.top_z.max(round2(junc_z));
+                            return Some(ChildBranch {
+                                tip_index: tip_idx,
+                                trunk_id: idx,
+                                start_x: tr.top_x,
+                                start_y: tr.top_y,
+                                start_z: round2(junc_z),
+                                mid_x: Some(round2(elbow.x)),
+                                mid_y: Some(round2(elbow.y)),
+                                mid_z: Some(round2(elbow.z)),
+                                end_x: tip.x,
+                                end_y: tip.y,
+                                end_z: tip.z,
+                                diameter_mm: branch_diam,
+                            });
+                        }
+                    }
+
+                    // (c) Step outward from elbow to a new clear external trunk
+                    for &r_t in &[2.0, 4.0, 6.5, 9.5, 13.0] {
+                        let min_dz = (r_t / max_tan).max(1.2);
+                        let junc_z = (elbow.z - min_dz).clamp(j_min, j_max);
+                        let dz = elbow.z - junc_z;
+                        if dz <= 0.25 || r_t / dz > max_tan {
+                            continue;
+                        }
+                        for t_step in 0..16 {
+                            let t_ang = out_ang + TAU * (t_step as f64) / 16.0;
+                            let tx = elbow.x + r_t * t_ang.cos();
+                            let ty = elbow.y + r_t * t_ang.sin();
+                            if !collider.vertical_drop_clear(tx, ty, junc_z, z_base, trunk_clearance) {
+                                continue;
+                            }
+                            let junc = Vec3::new(tx, ty, junc_z);
+                            if collider.segment_clears_mesh(junc, elbow, branch_clearance) {
+                                let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, false);
+                                return Some(ChildBranch {
+                                    tip_index: tip_idx,
+                                    trunk_id,
+                                    start_x: round2(tx),
+                                    start_y: round2(ty),
+                                    start_z: round2(junc_z),
+                                    mid_x: Some(round2(elbow.x)),
+                                    mid_y: Some(round2(elbow.y)),
+                                    mid_z: Some(round2(elbow.z)),
+                                    end_x: tip.x,
+                                    end_y: tip.y,
+                                    end_z: tip.z,
+                                    diameter_mm: branch_diam,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
