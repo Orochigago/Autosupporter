@@ -6,7 +6,7 @@
       "name": "Elegoo Saturn 4 Ultra (12K)",
       "build_volume_mm": { "x": 218.88, "y": 122.88, "z": 220.0 },
       "pixel_xy_um": { "x": 19.0, "y": 24.0 },
-      "display_resolution": null,
+      "display_resolution": { "x": 11520, "y": 5120 },
       "wavelength_nm": 405,
       "irradiance_mw_cm2": null,
       "irradiance_baseline_mw_cm2": 4.25,

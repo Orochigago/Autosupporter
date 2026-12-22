@@ -81,6 +81,8 @@ pub struct ResinSpec {
     pub name: String,
     pub confidence_tier: ConfidenceTier,
     pub resin_class: ResinClass,
+    #[serde(default)]
+    pub is_water_wash: bool,
     pub liquid_density_g_cm3: f64,
     pub solid_density_g_cm3: f64,
     pub viscosity_25c_mpa_s: f64,
@@ -175,8 +177,16 @@ pub struct PeelThermalProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SupportPreset {
     pub estimated_mass_g: f64,
+    pub f_tilt: f64,
+    pub f_eta: f64,
+    pub f_mech: f64,
+    pub f_mass: f64,
     pub tip_diameter_mm: f64,
     pub tip_penetration_mm: f64,
+    pub shaft_diameter_mm: f64,
+    pub bracing_diameter_mm: f64,
+    pub bracing_trigger_height_mm: f64,
+    pub body_clearance_mm: f64,
     pub cone_draft_angle_deg: f64,
     pub bracing_spacing_mm: f64,
     pub raft_thickness_mm: f64,

@@ -175,12 +175,21 @@ impl TriangulationEngine {
             transition_layers,
             mut wait_after_retract_s,
             wait_before_lift_s,
-        ) = match (printer.peel_mechanism, multi_plate_mode) {
+        ): (u32, f64, u32, f64, f64) = match (printer.peel_mechanism, multi_plate_mode) {
             (PeelMechanism::TiltRelease, false) => (5, 31.0, 3, 2.5, 1.0),
             (PeelMechanism::TiltRelease, true) => (7, 37.5, 5, 5.0, 2.0),
             (PeelMechanism::VerticalLift, false) => (5, 32.0, 4, 3.0, 1.0),
             (PeelMechanism::VerticalLift, true) => (7, 38.0, 5, 5.5, 2.0),
         };
+
+        // High-viscosity resin (e.g. Anycubic Water-Wash ABS-Like 3.0 @ 400-500 mPa·s) needs extra settle time.
+        if resin.viscosity_25c_mpa_s >= 350.0 {
+            wait_after_retract_s = if multi_plate_mode {
+                wait_after_retract_s.max(5.5)
+            } else {
+                wait_after_retract_s.max(3.5)
+            };
+        }
 
         let mut lift_speed_mm_min = if multi_plate_mode {
             film_max_lift_speed_mm_min * 0.85
@@ -239,18 +248,44 @@ impl TriangulationEngine {
             });
         }
 
-        // Phase 3: Geometry & mass-adaptive support presets
+        // Phase 3: Deterministic 4-factor parametric support sizing (Antigravity Spec §5)
         let estimated_mass_g = req.mesh.volume_cm3 * resin.solid_density_g_cm3;
-        let heavy_or_viscous = estimated_mass_g >= 80.0 || effective_viscosity_mpa_s >= 350.0;
-        let (tip_diameter_mm, tip_penetration_mm, bracing_spacing_mm) = if heavy_or_viscous {
-            (0.62, 0.30, 10.0)
+        let f_tilt = match (printer.peel_mechanism, multi_plate_mode) {
+            (PeelMechanism::TiltRelease, false) => 0.85,
+            (PeelMechanism::TiltRelease, true) => 0.95,
+            (PeelMechanism::VerticalLift, _) => 1.00,
+        };
+        let f_eta = (resin.viscosity_25c_mpa_s / 200.0).max(0.5).powf(0.20);
+        let elong_pct = resin.elongation_pct.unwrap_or(20.0);
+        let f_mech = 1.0 + 0.005 * (elong_pct - 20.0).max(0.0);
+        let f_mass: f64 = if estimated_mass_g < 15.0 {
+            1.00
+        } else if estimated_mass_g < 80.0 {
+            1.15
         } else {
-            estimated_fields.push("supports.light_part_tip_preset".to_string());
-            (0.40, 0.20, 12.0)
+            1.35
         };
 
-        let critical_overhang_angle_deg = if multi_plate_mode { 36.0 } else { 38.0 };
+        let base_crit = if multi_plate_mode { 35.0 } else { 38.0 };
+        let critical_overhang_angle_deg = if f_eta > 1.10 { base_crit - 2.0 } else { base_crit };
         let anchor_density = if multi_plate_mode { "high" } else { "standard" };
+
+        let is_heavy_functional = estimated_mass_g >= 80.0;
+        let (base_tip, tip_penetration_mm, base_shaft, bracing_spacing_mm) = if is_heavy_functional {
+            (0.60, 0.30, 1.60, 10.0)
+        } else {
+            (0.30, 0.10, 1.00, 10.0)
+        };
+
+        let tip_scale = (f_tilt * f_eta * f_mass.sqrt()).clamp(0.85, 1.30);
+        let tip_diameter_mm = round2(base_tip * tip_scale);
+        let shaft_diameter_mm = round2(base_shaft * f_mech * f_mass.sqrt());
+        let bracing_diameter_mm = round2((0.55 * shaft_diameter_mm).clamp(0.45, 1.10));
+        let bracing_trigger_height_mm = round2(10.0 / f_mech);
+        let body_clearance_mm = round2(
+            (0.50 + 0.0005 * (resin.viscosity_25c_mpa_s - 200.0).max(0.0)).max(0.50),
+        );
+
         let suction_cup_warning = req.mesh.has_enclosed_cavities
             || req.mesh.volume_cm3 >= 60.0
             || req.mesh.max_area_mm2 >= 2500.0;
@@ -259,7 +294,14 @@ impl TriangulationEngine {
             diagnostics.push(Diagnostic {
                 code: "SUCTION_CUP_ADVISORY".to_string(),
                 severity: DiagnosticSeverity::Warning,
-                message: "High cross-section/volume or enclosed cavities detected: hollow part and add drainage holes to prevent hydraulic suction cups (full mesh cavity check pending libigl/OpenVDB integration).".to_string(),
+                message: "High cross-section/volume or enclosed cavities detected: hollow part and add drainage holes toward -Z.".to_string(),
+            });
+        }
+        if resin.is_water_wash {
+            diagnostics.push(Diagnostic {
+                code: "WATER_WASH_REMOVAL_PROTOCOL".to_string(),
+                severity: DiagnosticSeverity::Info,
+                message: "Rimozione supporti pre-UV in acqua calda 40–50 °C (20–60 s miniature, max 3 min), asciugatura completa, poi cura UV 3 min.".to_string(),
             });
         }
 
@@ -299,8 +341,16 @@ impl TriangulationEngine {
             },
             supports: SupportPreset {
                 estimated_mass_g: round2(estimated_mass_g),
+                f_tilt,
+                f_eta: round2(f_eta),
+                f_mech: round2(f_mech),
+                f_mass,
                 tip_diameter_mm,
                 tip_penetration_mm,
+                shaft_diameter_mm,
+                bracing_diameter_mm,
+                bracing_trigger_height_mm,
+                body_clearance_mm,
                 cone_draft_angle_deg: 60.0,
                 bracing_spacing_mm,
                 raft_thickness_mm: 1.2,

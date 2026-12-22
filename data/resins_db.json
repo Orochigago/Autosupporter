@@ -4,34 +4,27 @@
     {
       "id": "anycubic_water_wash_abs_like_3_0",
       "name": "Anycubic Water-Wash ABS-Like 3.0",
-      "confidence_tier": "estimated",
+      "confidence_tier": "vendor_tds",
       "resin_class": "abs_like",
-      "liquid_density_g_cm3": 1.14,
-      "solid_density_g_cm3": 1.20,
-      "viscosity_25c_mpa_s": 235.0,
-      "viscosity_range_mpa_s": [220.0, 250.0],
-      "shore_hardness": "76D",
-      "tensile_mpa": 44.0,
-      "elongation_pct": 16.0,
-      "hdt_045mpa_c": 78.0,
-      "shrinkage_pct_range": [3.4, 4.24],
+      "is_water_wash": true,
+      "liquid_density_g_cm3": 1.075,
+      "solid_density_g_cm3": 1.10,
+      "viscosity_25c_mpa_s": 450.0,
+      "viscosity_range_mpa_s": [400.0, 500.0],
+      "shore_hardness": "83-86D",
+      "tensile_mpa": 41.0,
+      "elongation_pct": 40.0,
+      "hdt_045mpa_c": null,
+      "shrinkage_pct_range": [4.0, 5.0],
       "ec_mj_cm2": null,
       "dp_um": null,
       "pigment_factor_default": 1.0,
       "estimated_fields": [
-        "liquid_density_g_cm3",
-        "solid_density_g_cm3",
-        "viscosity_25c_mpa_s",
-        "shore_hardness",
-        "tensile_mpa",
-        "elongation_pct",
-        "hdt_045mpa_c",
         "ec_mj_cm2",
         "dp_um"
       ],
       "hardware_todos": [
-        "TODO(hw): verify Water-Wash ABS-Like 3.0 values against official ISO TDS",
-        "TODO(hw): run 8-zone exposure calibration to measure Ec/Dp or tune k_macchina"
+        "TODO(hw): run Cones of Calibration V3 / 8-zone test to measure Ec/Dp or tune k_macchina on Saturn 4 Ultra"
       ]
     }
   ]
