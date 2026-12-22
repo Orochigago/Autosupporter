@@ -119,6 +119,12 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
                 "Branch mid->neck for tip {} pierced mesh!",
                 br.tip_index
             );
+        } else if (p_start.x - p_neck.x).abs() < 0.05 && (p_start.y - p_neck.y).abs() < 0.05 {
+            assert!(
+                voxel_collider.vertical_drop_clear(p_neck.x, p_neck.y, p_neck.z, p_start.z, r_clear),
+                "Vertical branch start->neck for tip {} pierced mesh!",
+                br.tip_index
+            );
         } else {
             assert!(p_start.minus(p_neck).length() <= 15.0);
             assert!(

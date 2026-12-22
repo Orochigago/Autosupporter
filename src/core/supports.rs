@@ -127,6 +127,18 @@ pub struct SupportClassCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedIsland {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub cell_count: usize,
+    pub supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedSupports {
     pub z_lift_mm: f64,
     pub body_clearance_mm: f64,
@@ -137,6 +149,8 @@ pub struct GeneratedSupports {
     pub bracing: Vec<BracingStrut>,
     pub counts: SupportClassCounts,
     pub pillars: Vec<SupportPillar>,
+    #[serde(default)]
+    pub islands: Vec<DetectedIsland>,
 }
 
 struct VoxelCell {
@@ -151,11 +165,11 @@ struct TrueIsland {
 }
 
 /// Zero-decimation slice-by-slice MSLA island detector:
-/// scans all triangles into a 0.30×0.30×0.25 mm voxel grid and finds every 2D connected
+/// scans all triangles into a 0.18×0.18×0.15 mm voxel grid and finds every 2D connected
 /// component in slice `iz` that has zero occupied 8-neighbors in slice `iz - 1`.
 fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsland> {
-    const XY_STEP: f64 = 0.22;
-    const Z_STEP: f64 = 0.18;
+    const XY_STEP: f64 = 0.18;
+    const Z_STEP: f64 = 0.15;
 
     let mut slices: HashMap<i32, HashMap<(i32, i32), VoxelCell>> = HashMap::new();
 
@@ -245,7 +259,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
                 n_sum.y += cell.normal_sum.y;
                 n_sum.z += cell.normal_sum.z;
 
-                if !has_support_below {
+                if !has_support_below && cell_count >= 3 {
                     if let Some(p_map) = prev {
                         'nbr_check: for dx in -1..=1 {
                             for dy in -1..=1 {
@@ -271,7 +285,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
                 }
             }
 
-            if !has_support_below {
+            if !has_support_below && cell_count >= 3 {
                 let n_len = n_sum.length();
                 let normal = if n_len > 0.05 {
                     let unit = Vec3::new(n_sum.x / n_len, n_sum.y / n_len, n_sum.z / n_len);
@@ -292,7 +306,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
         }
     }
 
-    // Merge micro-noise within 0.85 mm 3D distance, keeping lower Z first.
+    // Merge micro-noise within 0.65 mm 3D distance, keeping lower Z first.
     raw_islands.sort_by(|a, b| {
         a.min_pt
             .z
@@ -301,12 +315,29 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
     });
     let mut merged: Vec<TrueIsland> = Vec::new();
     for isl in raw_islands {
-        let duplicate = merged.iter().any(|m| m.min_pt.minus(isl.min_pt).length() < 0.85);
+        let duplicate = merged.iter().any(|m| m.min_pt.minus(isl.min_pt).length() < 0.65);
         if !duplicate {
             merged.push(isl);
         }
     }
     merged
+}
+
+/// Public zero-decimation island detection for highlighting unsupported red spots before supports.
+pub fn detect_islands_for_mesh(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<DetectedIsland> {
+    detect_true_islands(oriented_at_floor, z_lift_mm)
+        .into_iter()
+        .map(|isl| DetectedIsland {
+            x: round2(isl.min_pt.x),
+            y: round2(isl.min_pt.y),
+            z: round2(isl.min_pt.z),
+            nx: round2(isl.normal.x),
+            ny: round2(isl.normal.y),
+            nz: round2(isl.normal.z),
+            cell_count: isl.cell_count,
+            supported: false,
+        })
+        .collect()
 }
 
 /// Generates collision-free multi-tier semantic MSLA supports (Anchor, Micro, Light, Medium, Heavy) with:
@@ -319,8 +350,8 @@ pub fn generate_supports(
     preset: &SupportPreset,
     z_lift_mm: f64,
 ) -> GeneratedSupports {
-    let true_islands = detect_true_islands(oriented_at_floor, z_lift_mm);
-    let detected_islands = true_islands.len();
+    let mut islands = detect_islands_for_mesh(oriented_at_floor, z_lift_mm);
+    let detected_islands = islands.len();
 
     let collider = VoxelCollider::from_mesh_lifted(oriented_at_floor, z_lift_mm);
     let raw_bounds = oriented_at_floor.bounds();
@@ -342,9 +373,11 @@ pub fn generate_supports(
     let mut anchor_count = 0usize;
     let mut unrouted_islands = 0usize;
 
-    // Pass 1: Route 100% of true islands FIRST (no cap!).
-    for isl in &true_islands {
-        let is_lowest = isl.min_pt.z <= bounds.min.z + 1.5;
+    // Pass 1: Secure 100% of true islands (0 red spots) BEFORE any Bibbia overhang supports.
+    for isl in &mut islands {
+        let pt = Vec3::new(isl.x, isl.y, isl.z);
+        let n = Vec3::new(isl.nx, isl.ny, isl.nz);
+        let is_lowest = isl.z <= bounds.min.z + 1.5;
         let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
             if is_lowest && anchor_count < 4 {
                 (
@@ -373,59 +406,125 @@ pub fn generate_supports(
             };
 
         let is_micro = class == SupportClass::Micro;
-        let Some(neck) = find_clear_neck(&collider, isl.min_pt, isl.normal, model_center, z_base, is_micro) else {
-            unrouted_islands += 1;
-            continue;
-        };
+        let tip_idx = tips.len();
 
-        let tip = SupportTip {
-            x: round2(isl.min_pt.x),
-            y: round2(isl.min_pt.y),
-            z: round2(isl.min_pt.z),
-            nx: round2(isl.normal.x),
-            ny: round2(isl.normal.y),
-            nz: round2(isl.normal.z),
+        let make_tip = |neck: Vec3, c: SupportClass, td: f64, pen: f64, cs: &str, zt: &str| SupportTip {
+            x: isl.x,
+            y: isl.y,
+            z: isl.z,
+            nx: isl.nx,
+            ny: isl.ny,
+            nz: isl.nz,
             neck_x: round2(neck.x),
             neck_y: round2(neck.y),
             neck_z: round2(neck.z),
-            class,
-            tip_diameter_mm,
-            penetration_mm,
-            contact_shape: contact_shape.to_string(),
-            zone_tag: zone_tag.to_string(),
+            class: c,
+            tip_diameter_mm: td,
+            penetration_mm: pen,
+            contact_shape: cs.to_string(),
+            zone_tag: zt.to_string(),
         };
 
-        let tip_idx = tips.len();
-        let routed = route_tip_collision_free(
+        // Tier 1: Standard collision-free neck + routing
+        let mut routed: Option<(SupportTip, ChildBranch)> = find_clear_neck(
             &collider,
-            &mut trunks,
-            &tip,
-            tip_idx,
-            z_base,
-            preset,
-            body_clearance,
-            body_clearance,
+            pt,
+            n,
             model_center,
+            z_base,
+            is_micro,
         )
-        .or_else(|| {
-            // Last-resort pass for true islands so delicate hooks/beak tips are never left floating.
+        .and_then(|neck| {
+            let t = make_tip(neck, class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag);
             route_tip_collision_free(
                 &collider,
                 &mut trunks,
-                &tip,
+                &t,
                 tip_idx,
                 z_base,
                 preset,
                 body_clearance,
-                0.25,
+                body_clearance,
                 model_center,
+                None,
+                false,
             )
+            .map(|b| (t, b))
         });
 
-        if let Some(branch) = routed {
-            if class == SupportClass::Anchor {
+        // Tier 2: Lateral-outward micro exit (try multiple clear necks across 16 dirs)
+        if routed.is_none() {
+            let necks = find_clear_necks_multi(
+                &collider,
+                pt,
+                model_center,
+                z_base,
+                &[1.1, 0.85, 0.65],
+                0.16,
+                0.24,
+                0.45,
+                6,
+            );
+            for neck in necks {
+                let t = make_tip(neck, class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag);
+                if let Some(b) = route_tip_collision_free(
+                    &collider,
+                    &mut trunks,
+                    &t,
+                    tip_idx,
+                    z_base,
+                    preset,
+                    body_clearance,
+                    0.22,
+                    model_center,
+                    None,
+                    false,
+                ) {
+                    routed = Some((t, b));
+                    break;
+                }
+            }
+        }
+
+        // Tier 3: Tight-crevice micro rescue (still 100% zero-collision on VoxelCollider)
+        if routed.is_none() {
+            let necks = find_clear_necks_multi(
+                &collider,
+                pt,
+                model_center,
+                z_base,
+                &[0.85, 0.65, 0.50],
+                0.12,
+                0.18,
+                0.35,
+                8,
+            );
+            for neck in necks {
+                let t = make_tip(neck, SupportClass::Micro, 0.20, 0.06, "micro_sphere", "true_island_micro");
+                if let Some(b) = route_tip_collision_free(
+                    &collider,
+                    &mut trunks,
+                    &t,
+                    tip_idx,
+                    z_base,
+                    preset,
+                    body_clearance,
+                    0.12,
+                    model_center,
+                    Some(0.55),
+                    true,
+                ) {
+                    routed = Some((t, b));
+                    break;
+                }
+            }
+        }
+
+        if let Some((tip, branch)) = routed {
+            if tip.class == SupportClass::Anchor {
                 anchor_count += 1;
             }
+            isl.supported = true;
             tips.push(tip);
             branches.push(branch);
         } else {
@@ -613,6 +712,8 @@ pub fn generate_supports(
                     body_clearance,
                     body_clearance,
                     model_center,
+                    None,
+                    false,
                 ) {
                     tips.push(tip);
                     branches.push(branch);
@@ -662,6 +763,8 @@ pub fn generate_supports(
             body_clearance,
             body_clearance,
             model_center,
+            None,
+            false,
         ) {
             tips.push(tip);
             branches.push(branch);
@@ -809,6 +912,7 @@ pub fn generate_supports(
         bracing,
         counts,
         pillars,
+        islands,
     }
 }
 
@@ -864,6 +968,59 @@ fn find_clear_neck(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn find_clear_necks_multi(
+    collider: &VoxelCollider,
+    tip: Vec3,
+    model_center: Vec3,
+    z_base: f64,
+    neck_lens: &[f64],
+    clearance: f64,
+    neck_sphere: f64,
+    start_off: f64,
+    max_necks: usize,
+) -> Vec<Vec3> {
+    let rx = tip.x - model_center.x;
+    let ry = tip.y - model_center.y;
+    let r_len = (rx * rx + ry * ry).sqrt();
+    let base_ang = if r_len > 1e-3 { ry.atan2(rx) } else { 0.0 };
+    let mut out = Vec::new();
+
+    for &neck_len in neck_lens {
+        for dz in [-0.70, -0.35, -1.0] {
+            for step in 0..16 {
+                let ang = base_ang + TAU * (step as f64) / 16.0;
+                let dir = Vec3::new(ang.cos(), ang.sin(), dz).normalize();
+                let neck = Vec3::new(
+                    tip.x + dir.x * neck_len,
+                    tip.y + dir.y * neck_len,
+                    tip.z + dir.z * neck_len,
+                );
+                if neck.z < z_base + 0.5 {
+                    continue;
+                }
+                if !collider.sphere_clears(neck, neck_sphere) {
+                    continue;
+                }
+                let start = Vec3::new(
+                    tip.x + dir.x * start_off,
+                    tip.y + dir.y * start_off,
+                    tip.z + dir.z * start_off,
+                );
+                if collider.segment_clears_mesh(neck, start, clearance)
+                    && !out.iter().any(|p: &Vec3| p.minus(neck).length() < 0.35)
+                {
+                    out.push(neck);
+                    if out.len() >= max_necks {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn route_tip_collision_free(
     collider: &VoxelCollider,
     trunks: &mut Vec<ParentTrunk>,
@@ -874,15 +1031,17 @@ fn route_tip_collision_free(
     trunk_pad: f64,
     branch_pad: f64,
     model_center: Vec3,
+    branch_diam_override: Option<f64>,
+    extra_elbow_mode: bool,
 ) -> Option<ChildBranch> {
     let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
     let is_anchor = tip.class == SupportClass::Anchor;
-    let branch_diam = match tip.class {
+    let branch_diam = branch_diam_override.unwrap_or(match tip.class {
         SupportClass::Micro => 0.72,
         SupportClass::Light => 0.95,
         SupportClass::Medium => 1.25,
         SupportClass::Heavy | SupportClass::Anchor => 1.65,
-    };
+    });
     let branch_r = branch_diam * 0.5;
     let base_upper = if is_anchor {
         (preset.shaft_diameter_mm * 1.45).max(1.50)
@@ -958,8 +1117,7 @@ fn route_tip_collision_free(
     // 2. Straight vertical trunk directly under neck if drop is completely clear.
     if collider.vertical_drop_clear(neck.x, neck.y, neck.z, z_base, trunk_clearance) {
         let junc_z = (neck.z - 1.5).max(z_base + 0.8);
-        let junc = Vec3::new(neck.x, neck.y, junc_z);
-        if collider.segment_clears_mesh(junc, neck, branch_clearance) {
+        if collider.vertical_drop_clear(neck.x, neck.y, neck.z, junc_z, branch_clearance) {
             let trunk_id = push_trunk(trunks, neck.x, neck.y, junc_z, z_base, preset, is_anchor);
             return Some(ChildBranch {
                 tip_index: tip_idx,
@@ -1017,30 +1175,44 @@ fn route_tip_collision_free(
     }
 
     // 4. Multi-height 2-segment external elbow (tall trunk -> elbow -> short branch <= 13 mm).
-    let elbow_radii = [3.0, 5.0, 7.5, 10.0, 12.5];
+    let elbow_radii_std = [3.0, 5.0, 7.5, 10.0, 12.5];
+    let elbow_radii_ext = [2.0, 4.0, 6.5, 9.0, 12.0, 15.0, 18.0];
+    let elbow_radii: &[f64] = if extra_elbow_mode {
+        &elbow_radii_ext
+    } else {
+        &elbow_radii_std
+    };
+    let ang_steps: usize = if extra_elbow_mode { 24 } else { 16 };
+    let dz_offs_std = [2.2, 1.4, 0.8];
+    let dz_offs_ext = [2.5, 1.5, 0.8, 0.3];
+    let dz_offs: &[f64] = if extra_elbow_mode {
+        &dz_offs_ext
+    } else {
+        &dz_offs_std
+    };
     let trunk_top_max = (neck.z - 1.2).max(z_base + 1.0);
     let trunk_top_z = (neck.z - 3.5).clamp(z_base + 1.0, trunk_top_max);
     let e_min = trunk_top_z + 0.4;
-    let e_max = neck.z - 0.5;
+    let e_max = neck.z - 0.3;
     if e_min > e_max {
         return None;
     }
-    for &r in &elbow_radii {
-        for step in 0..16 {
-            let ang = out_ang + TAU * (step as f64) / 16.0;
+    for &r in elbow_radii {
+        for step in 0..ang_steps {
+            let ang = out_ang + TAU * (step as f64) / (ang_steps as f64);
             let tx = neck.x + r * ang.cos();
             let ty = neck.y + r * ang.sin();
             if !collider.vertical_drop_clear(tx, ty, trunk_top_z, z_base, trunk_clearance) {
                 continue;
             }
             let junc = Vec3::new(tx, ty, trunk_top_z);
-            for dz_off in [2.2, 1.4, 0.8] {
+            for &dz_off in dz_offs {
                 let elbow_z = (neck.z - dz_off).clamp(e_min, e_max);
                 if elbow_z <= trunk_top_z + 0.2 {
                     continue;
                 }
                 let elbow = Vec3::new(tx, ty, elbow_z);
-                if elbow.minus(neck).length() > 13.0 {
+                if elbow.minus(neck).length() > 14.5 {
                     continue;
                 }
                 if collider.segment_clears_mesh(junc, elbow, branch_clearance)

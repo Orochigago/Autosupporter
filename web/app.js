@@ -128,6 +128,13 @@ const raftMat = new THREE.MeshStandardMaterial({
   roughness: 0.75,
   metalness: 0.15,
 });
+const islandRedMat = new THREE.MeshStandardMaterial({
+  color: 0xff1e1e,
+  emissive: 0xff0000,
+  emissiveIntensity: 0.85,
+  roughness: 0.25,
+  metalness: 0.0,
+});
 
 function addSegmentMesh(group, p0, p1, r0, r1, mat, modelId, radialSegs = 6) {
   const dir = new THREE.Vector3().subVectors(p1, p0);
@@ -342,6 +349,16 @@ async function syncModels3D(models) {
         }
       }
 
+      // Red spots ("macchie rosse") for any unsupported true islands
+      const islands = m.islands || m.supports?.islands || [];
+      for (const isl of islands) {
+        if (isl.supported) continue;
+        const spot = new THREE.Mesh(new THREE.SphereGeometry(0.55, 12, 10), islandRedMat);
+        spot.position.set(isl.x, isl.z, -isl.y);
+        spot.userData.modelId = m.id;
+        group.add(spot);
+      }
+
       modelsGroup.add(group);
       state.modelGroups.set(m.id, { group, partMesh });
     } catch (err) {
@@ -517,7 +534,15 @@ function renderPlate(resp, reloadMeshes = true) {
     const sub = document.createElement("span");
     sub.className = "model-sub";
     sub.textContent = `${m.analysis.volume_cm3.toFixed(1)} cm³ · rot ${m.rx_deg}°/${m.ry_deg}° · ${pillars}`;
-    info.append(name, sub);
+    const islands = m.islands || m.supports?.islands || [];
+    const unsupportedIslands = islands.filter((i) => !i.supported).length;
+    const islBadge = document.createElement("span");
+    islBadge.className = unsupportedIslands > 0 ? "island-badge-err" : "island-badge-ok";
+    islBadge.textContent =
+      unsupportedIslands > 0
+        ? `⚠ ${unsupportedIslands} isole rosse`
+        : `✓ 0 isole rosse`;
+    info.append(name, sub, islBadge);
 
     const del = document.createElement("button");
     del.type = "button";

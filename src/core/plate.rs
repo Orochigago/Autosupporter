@@ -10,8 +10,8 @@ use crate::core::models::{MeshMetrics, TriangulationRequest, TriangulationResult
 use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
 use crate::core::support_mesh::build_supported_model_mesh;
 use crate::core::supports::{
-    generate_supports, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM,
-    MULTI_PLATE_RAFT_CLEARANCE_MM,
+    detect_islands_for_mesh, generate_supports, DetectedIsland, GeneratedSupports,
+    DEFAULT_RAFT_CLEARANCE_MM, MULTI_PLATE_RAFT_CLEARANCE_MM,
 };
 
 #[derive(Debug, Error)]
@@ -56,6 +56,8 @@ pub struct PlateModel {
     pub baseline_overhang_area_mm2: f64,
     pub analysis: MeshAnalysis,
     pub supports: Option<GeneratedSupports>,
+    #[serde(default)]
+    pub islands: Vec<DetectedIsland>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,6 +199,7 @@ impl PlateStore {
             baseline_overhang_area_mm2: placeholder_analysis.overhang_area_mm2,
             analysis: placeholder_analysis,
             supports: None,
+            islands: Vec::new(),
         };
         self.state.models.push(model);
         self.auto_arrange(engine)?;
@@ -498,11 +501,17 @@ impl PlateStore {
 
         for m in &mut self.state.models {
             m.supports = None;
+            m.islands.clear();
         }
         if self.state.settings.auto_supports {
             for (idx, floor_mesh) in loaded_meshes {
                 let sup = generate_supports(&floor_mesh, &support_preset, z_lift);
+                self.state.models[idx].islands = sup.islands.clone();
                 self.state.models[idx].supports = Some(sup);
+            }
+        } else {
+            for (idx, floor_mesh) in loaded_meshes {
+                self.state.models[idx].islands = detect_islands_for_mesh(&floor_mesh, z_lift);
             }
         }
 
