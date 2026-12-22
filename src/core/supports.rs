@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::collision::MeshCollider;
 use crate::core::mesh::{Mesh, Vec3};
 use crate::core::models::SupportPreset;
 
@@ -26,6 +27,9 @@ pub struct SupportTip {
     pub nx: f64,
     pub ny: f64,
     pub nz: f64,
+    pub neck_x: f64,
+    pub neck_y: f64,
+    pub neck_z: f64,
     pub class: SupportClass,
     pub tip_diameter_mm: f64,
     pub penetration_mm: f64,
@@ -55,6 +59,9 @@ pub struct ChildBranch {
     pub start_x: f64,
     pub start_y: f64,
     pub start_z: f64,
+    pub mid_x: Option<f64>,
+    pub mid_y: Option<f64>,
+    pub mid_z: Option<f64>,
     pub end_x: f64,
     pub end_y: f64,
     pub end_z: f64,
@@ -127,32 +134,43 @@ pub struct GeneratedSupports {
     pub pillars: Vec<SupportPillar>,
 }
 
-/// Generates multi-tier semantic MSLA supports (Anchor, Micro, Light, Medium, Heavy) with:
-/// - Parent-Child branching trees (straight vertical for H < 7 mm),
-/// - Selective thin single-diagonal cross-bracing (only for H >= bracing_trigger_height_mm),
-/// - Tip-clustering fans for high-saliency islands and external Fin/Spine rows for long edges,
-/// - Skate/beveled raft (1.2 mm thick, 45° bevel).
+/// Generates collision-free multi-tier semantic MSLA supports (Anchor, Micro, Light, Medium, Heavy) with:
+/// - 3D mesh collision avoidance (`MeshCollider`) enforcing `body_clearance_mm >= 0.65 mm`,
+/// - Parent-Child branching trees from the base raft (never model-to-model pins),
+/// - Selective thin single-diagonal cross-bracing (collision-checked),
+/// - Shallow easy-removal `micro_sphere` tips and beveled skate raft.
 pub fn generate_supports(
     oriented_at_floor: &Mesh,
     preset: &SupportPreset,
     z_lift_mm: f64,
 ) -> GeneratedSupports {
-    let sampled = oriented_at_floor.decimated_for_search(25_000);
-    let lifted = sampled.oriented(0.0, 0.0, z_lift_mm);
-    let bounds = lifted.bounds();
-    let nz_threshold = -preset.critical_overhang_angle_deg.to_radians().sin();
-    let body_clearance = preset.body_clearance_mm.max(0.50);
+    let lifted_full = oriented_at_floor
+        .decimated_for_search(80_000)
+        .oriented(0.0, 0.0, z_lift_mm);
+    let collider = MeshCollider::new(&lifted_full, 2.0);
 
-    // Adaptive spacing from Antigravity Spec §4.1
+    let sampled = oriented_at_floor
+        .decimated_for_search(25_000)
+        .oriented(0.0, 0.0, z_lift_mm);
+    let bounds = lifted_full.bounds();
+    let nz_threshold = -preset.critical_overhang_angle_deg.to_radians().sin();
+    let body_clearance = preset.body_clearance_mm.max(0.65);
+    let z_base = preset.raft_thickness_mm;
+    let model_center = Vec3::new(
+        0.5 * (bounds.min.x + bounds.max.x),
+        0.5 * (bounds.min.y + bounds.max.y),
+        0.5 * (bounds.min.z + bounds.max.z),
+    );
+
     let adaptive_spacing = if preset.anchor_density == "high" {
-        1.8
-    } else {
         2.2
-    };
-    let grid_cell = if preset.estimated_mass_g >= 80.0 {
-        8.0
     } else {
-        4.5
+        2.8
+    };
+    let max_tips = if preset.estimated_mass_g >= 80.0 {
+        95
+    } else {
+        65
     };
 
     struct Candidate {
@@ -168,16 +186,16 @@ pub fn generate_supports(
     let y_span = (bounds.max.y - bounds.min.y).max(1.0);
     let mut candidates: Vec<Candidate> = Vec::new();
 
-    for t in &lifted.triangles {
+    for t in &sampled.triangles {
         let n = t.normal();
         let c = t.centroid();
         let area = t.area();
         let is_lowest = c.z <= bounds.min.z + 1.4;
         if n.z < nz_threshold || is_lowest {
-            // Heuristic local slenderness: small triangle near outer X/Y wing.
-            let radial = ((c.x * c.x + c.y * c.y).sqrt()) / (0.5 * x_span.max(y_span));
+            let radial = ((c.x - model_center.x).powi(2) + (c.y - model_center.y).powi(2)).sqrt()
+                / (0.5 * x_span.max(y_span));
             let is_slender = area < 0.45 && radial > 0.55;
-            let is_front_salient = c.y < 0.0;
+            let is_front_salient = c.y < model_center.y;
             candidates.push(Candidate {
                 pt: c,
                 n,
@@ -191,13 +209,14 @@ pub fn generate_supports(
 
     candidates.sort_by(|a, b| a.pt.z.partial_cmp(&b.pt.z).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Step 1: Select & classify SupportTips (max 140 tips to keep resin flow open).
     let mut tips: Vec<SupportTip> = Vec::new();
+    let mut trunks: Vec<ParentTrunk> = Vec::new();
+    let mut branches: Vec<ChildBranch> = Vec::new();
     let min_dist_sq = adaptive_spacing * adaptive_spacing;
     let mut anchor_count = 0usize;
 
     for cand in &candidates {
-        if tips.len() >= 140 {
+        if tips.len() >= max_tips {
             break;
         }
         let too_close = tips.iter().any(|t| {
@@ -210,188 +229,139 @@ pub fn generate_supports(
             continue;
         }
 
-        if cand.is_lowest && anchor_count < 5 {
-            anchor_count += 1;
-            let tip_d = (preset.tip_diameter_mm * 1.65).clamp(0.45, 0.70);
-            tips.push(SupportTip {
-                x: round2(cand.pt.x),
-                y: round2(cand.pt.y),
-                z: round2(cand.pt.z),
-                nx: round2(cand.n.x),
-                ny: round2(cand.n.y),
-                nz: round2(cand.n.z),
-                class: SupportClass::Anchor,
-                tip_diameter_mm: round2(tip_d),
-                penetration_mm: 0.25,
-                contact_shape: "cone_60".to_string(),
-                zone_tag: "local_minimum".to_string(),
-            });
-        } else if cand.is_slender {
-            tips.push(SupportTip {
-                x: round2(cand.pt.x),
-                y: round2(cand.pt.y),
-                z: round2(cand.pt.z),
-                nx: round2(cand.n.x),
-                ny: round2(cand.n.y),
-                nz: round2(cand.n.z),
-                class: SupportClass::Micro,
-                tip_diameter_mm: 0.20,
-                penetration_mm: 0.07,
-                contact_shape: "micro_sphere".to_string(),
-                zone_tag: "slender_weapon".to_string(),
-            });
-        } else if cand.area > 3.5 && cand.is_front_salient {
-            // High-saliency island: Tip-Clustering Fan (3 Micro/Light tips instead of Heavy).
-            for dx in [-0.9, 0.0, 0.9] {
-                if tips.len() >= 140 {
-                    break;
-                }
-                tips.push(SupportTip {
-                    x: round2(cand.pt.x + dx),
-                    y: round2(cand.pt.y),
-                    z: round2(cand.pt.z),
-                    nx: round2(cand.n.x),
-                    ny: round2(cand.n.y),
-                    nz: round2(cand.n.z),
-                    class: SupportClass::Micro,
-                    tip_diameter_mm: 0.22,
-                    penetration_mm: 0.08,
-                    contact_shape: "micro_sphere".to_string(),
-                    zone_tag: "high_saliency_fan".to_string(),
-                });
+        let Some(neck) = find_clear_neck(&collider, cand.pt, cand.n, model_center, z_base) else {
+            continue;
+        };
+
+        let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
+            if cand.is_lowest && anchor_count < 4 {
+                (
+                    SupportClass::Anchor,
+                    round2((preset.tip_diameter_mm * 1.55).clamp(0.45, 0.65)),
+                    0.22,
+                    "cone_60",
+                    "local_minimum",
+                )
+            } else if cand.is_slender {
+                (
+                    SupportClass::Micro,
+                    0.20,
+                    0.06,
+                    "micro_sphere",
+                    "slender_weapon",
+                )
+            } else if cand.area > 3.5 && cand.is_front_salient {
+                (
+                    SupportClass::Micro,
+                    0.20,
+                    0.06,
+                    "micro_sphere",
+                    "high_saliency_island",
+                )
+            } else if preset.estimated_mass_g >= 80.0 && !cand.is_front_salient && cand.area > 4.5
+            {
+                (
+                    SupportClass::Heavy,
+                    round2(preset.tip_diameter_mm.clamp(0.55, 0.70)),
+                    0.26,
+                    "cone_60",
+                    "heavy_structural",
+                )
+            } else if cand.area > 2.8 && !cand.is_front_salient {
+                (
+                    SupportClass::Medium,
+                    0.42,
+                    0.14,
+                    "micro_sphere",
+                    "standard_overhang",
+                )
+            } else {
+                (
+                    SupportClass::Light,
+                    round2(preset.tip_diameter_mm.clamp(0.26, 0.32)),
+                    0.08,
+                    "micro_sphere",
+                    "standard_overhang",
+                )
+            };
+
+        let mut tip = SupportTip {
+            x: round2(cand.pt.x),
+            y: round2(cand.pt.y),
+            z: round2(cand.pt.z),
+            nx: round2(cand.n.x),
+            ny: round2(cand.n.y),
+            nz: round2(cand.n.z),
+            neck_x: round2(neck.x),
+            neck_y: round2(neck.y),
+            neck_z: round2(neck.z),
+            class,
+            tip_diameter_mm,
+            penetration_mm,
+            contact_shape: contact_shape.to_string(),
+            zone_tag: zone_tag.to_string(),
+        };
+
+        let tip_idx = tips.len();
+        if let Some(branch) = route_tip_collision_free(
+            &collider,
+            &mut trunks,
+            &tip,
+            tip_idx,
+            z_base,
+            preset,
+            body_clearance,
+            model_center,
+        ) {
+            if class == SupportClass::Anchor {
+                anchor_count += 1;
             }
-        } else if preset.estimated_mass_g >= 80.0 && !cand.is_front_salient && cand.area > 4.0 {
-            tips.push(SupportTip {
-                x: round2(cand.pt.x),
-                y: round2(cand.pt.y),
-                z: round2(cand.pt.z),
-                nx: round2(cand.n.x),
-                ny: round2(cand.n.y),
-                nz: round2(cand.n.z),
-                class: SupportClass::Heavy,
-                tip_diameter_mm: round2(preset.tip_diameter_mm.clamp(0.55, 0.75)),
-                penetration_mm: 0.28,
-                contact_shape: "cone_60".to_string(),
-                zone_tag: "heavy_structural".to_string(),
-            });
-        } else if cand.area > 2.5 && !cand.is_front_salient {
-            tips.push(SupportTip {
-                x: round2(cand.pt.x),
-                y: round2(cand.pt.y),
-                z: round2(cand.pt.z),
-                nx: round2(cand.n.x),
-                ny: round2(cand.n.y),
-                nz: round2(cand.n.z),
-                class: SupportClass::Medium,
-                tip_diameter_mm: 0.42,
-                penetration_mm: 0.16,
-                contact_shape: "cone_60".to_string(),
-                zone_tag: "standard_overhang".to_string(),
-            });
+            tips.push(tip);
+            branches.push(branch);
         } else {
-            tips.push(SupportTip {
-                x: round2(cand.pt.x),
-                y: round2(cand.pt.y),
-                z: round2(cand.pt.z),
-                nx: round2(cand.n.x),
-                ny: round2(cand.n.y),
-                nz: round2(cand.n.z),
-                class: SupportClass::Light,
-                tip_diameter_mm: round2(preset.tip_diameter_mm.clamp(0.26, 0.34)),
-                penetration_mm: 0.10,
-                contact_shape: "micro_sphere".to_string(),
-                zone_tag: "standard_overhang".to_string(),
-            });
+            // Keep tip unused if no collision-free route exists.
+            tip.zone_tag.clear();
         }
     }
 
     if tips.is_empty() {
-        let cx = 0.5 * (bounds.min.x + bounds.max.x);
-        let cy = 0.5 * (bounds.min.y + bounds.max.y);
-        tips.push(SupportTip {
-            x: round2(cx),
-            y: round2(cy),
-            z: round2(bounds.min.z),
+        let fallback_pt = Vec3::new(model_center.x, model_center.y, bounds.min.z);
+        let fallback_n = Vec3::new(0.0, 0.0, -1.0);
+        let neck = find_clear_neck(&collider, fallback_pt, fallback_n, model_center, z_base)
+            .unwrap_or(Vec3::new(
+                fallback_pt.x,
+                fallback_pt.y,
+                (fallback_pt.z - 1.2).max(z_base + 0.5),
+            ));
+        let tip = SupportTip {
+            x: round2(fallback_pt.x),
+            y: round2(fallback_pt.y),
+            z: round2(fallback_pt.z),
             nx: 0.0,
             ny: 0.0,
             nz: -1.0,
+            neck_x: round2(neck.x),
+            neck_y: round2(neck.y),
+            neck_z: round2(neck.z),
             class: SupportClass::Anchor,
             tip_diameter_mm: 0.50,
             penetration_mm: 0.22,
             contact_shape: "cone_60".to_string(),
             zone_tag: "local_minimum".to_string(),
-        });
-    }
-
-    // Step 2: Parent-Child routing onto adaptive grid.
-    // Supports shorter than 7.0 mm stay straight vertical; taller tips converge on parent trunks
-    // within 10 mm horizontal radius while respecting body_clearance >= 0.65 mm.
-    let z_base = preset.raft_thickness_mm;
-    let mut grid_trunks: HashMap<(i32, i32), usize> = HashMap::new();
-    let mut trunks: Vec<ParentTrunk> = Vec::new();
-    let mut branches: Vec<ChildBranch> = Vec::new();
-
-    for (tip_idx, tip) in tips.iter().enumerate() {
-        let h = (tip.z - z_base).max(0.5);
-        let is_anchor = tip.class == SupportClass::Anchor;
-        let straight_vertical = h < 7.0 || is_anchor;
-
-        // Offset trunk outward by body_clearance if routing a tall tip away from model center.
-        let (gx, gy) = if straight_vertical {
-            (
-                (tip.x / 0.5).round() as i32,
-                (tip.y / 0.5).round() as i32,
-            )
-        } else {
-            (
-                (tip.x / grid_cell).round() as i32,
-                (tip.y / grid_cell).round() as i32,
-            )
         };
-
-        let trunk_id = if let Some(&existing_id) = grid_trunks.get(&(gx, gy)) {
-            let tr = &mut trunks[existing_id];
-            // Check branch angle <= 48° and max horizontal reach <= 10.0 mm
-            let dx = tip.x - tr.top_x;
-            let dy = tip.y - tr.top_y;
-            let horiz = (dx * dx + dy * dy).sqrt();
-            if horiz <= 10.0 && tip.z > tr.z_base + 2.5 {
-                tr.child_count += 1;
-                tr.top_z = tr.top_z.max((tip.z - 2.2).max(z_base + 1.5));
-                if is_anchor {
-                    tr.is_anchor = true;
-                }
-                existing_id
-            } else {
-                create_trunk(&mut trunks, tip, z_base, preset, body_clearance)
-            }
-        } else {
-            let id = create_trunk(&mut trunks, tip, z_base, preset, body_clearance);
-            if !straight_vertical {
-                grid_trunks.insert((gx, gy), id);
-            }
-            id
-        };
-
-        let tr = &trunks[trunk_id];
-        let junction_z = (tip.z - 2.0).clamp(z_base + 0.5, tr.top_z);
-        let branch_diam = match tip.class {
-            SupportClass::Micro => 0.72,
-            SupportClass::Light => 0.95,
-            SupportClass::Medium => 1.25,
-            SupportClass::Heavy | SupportClass::Anchor => 1.65,
-        };
-        branches.push(ChildBranch {
-            tip_index: tip_idx,
-            trunk_id,
-            start_x: round2(tr.top_x),
-            start_y: round2(tr.top_y),
-            start_z: round2(junction_z),
-            end_x: tip.x,
-            end_y: tip.y,
-            end_z: tip.z,
-            diameter_mm: branch_diam,
-        });
+        if let Some(branch) = route_tip_collision_free(
+            &collider,
+            &mut trunks,
+            &tip,
+            0,
+            z_base,
+            preset,
+            body_clearance,
+            model_center,
+        ) {
+            tips.push(tip);
+            branches.push(branch);
+        }
     }
 
     // Scale parent trunk shaft +4% per child branch capped at +40% (Antigravity Spec §3).
@@ -406,7 +376,7 @@ pub fn generate_supports(
         tr.lower_diameter_mm = round2((base_upper * growth * 1.22).clamp(1.10, 2.60));
     }
 
-    // Step 3: Selective thin single-diagonal cross-bracing (only for trunks >= bracing_trigger_height_mm).
+    // Selective thin single-diagonal cross-bracing (collision-checked against model mesh).
     let mut bracing: Vec<BracingStrut> = Vec::new();
     let trigger_h = preset.bracing_trigger_height_mm;
     for i in 0..trunks.len() {
@@ -414,7 +384,6 @@ pub fn generate_supports(
         if h_i < trigger_h {
             continue;
         }
-        // Connect to nearest tall neighbor within 3.5..=14.0 mm (single diagonal, no dense X wall).
         let mut best_j: Option<(usize, f64)> = None;
         for j in (i + 1)..trunks.len() {
             let h_j = trunks[j].top_z - trunks[j].z_base;
@@ -431,33 +400,42 @@ pub fn generate_supports(
         if let Some((j, _)) = best_j {
             let min_shaft = trunks[i].upper_diameter_mm.min(trunks[j].upper_diameter_mm);
             let strut_d = round2((0.55 * min_shaft).clamp(0.45, 1.10));
+            let strut_clearance = strut_d * 0.5 + body_clearance;
             let z_low = z_base + 1.5;
             let z_high = (trunks[i].top_z.min(trunks[j].top_z) - 1.5).max(z_low + 2.0);
-            bracing.push(BracingStrut {
-                x1: trunks[i].base_x,
-                y1: trunks[i].base_y,
-                z1: round2(z_low),
-                x2: trunks[j].base_x,
-                y2: trunks[j].base_y,
-                z2: round2(z_high),
-                diameter_mm: strut_d,
-            });
-            // Double diagonal only at base of tall Anchor trunks
-            if trunks[i].is_anchor && trunks[j].is_anchor {
+            let p1 = Vec3::new(trunks[i].base_x, trunks[i].base_y, round2(z_low));
+            let p2 = Vec3::new(trunks[j].base_x, trunks[j].base_y, round2(z_high));
+
+            if collider.segment_clears_mesh(p1, p2, strut_clearance) {
                 bracing.push(BracingStrut {
-                    x1: trunks[i].base_x,
-                    y1: trunks[i].base_y,
-                    z1: round2(z_high),
-                    x2: trunks[j].base_x,
-                    y2: trunks[j].base_y,
-                    z2: round2(z_low),
+                    x1: p1.x,
+                    y1: p1.y,
+                    z1: p1.z,
+                    x2: p2.x,
+                    y2: p2.y,
+                    z2: p2.z,
                     diameter_mm: strut_d,
                 });
+                if trunks[i].is_anchor && trunks[j].is_anchor {
+                    let q1 = Vec3::new(trunks[i].base_x, trunks[i].base_y, round2(z_high));
+                    let q2 = Vec3::new(trunks[j].base_x, trunks[j].base_y, round2(z_low));
+                    if collider.segment_clears_mesh(q1, q2, strut_clearance) {
+                        bracing.push(BracingStrut {
+                            x1: q1.x,
+                            y1: q1.y,
+                            z1: q1.z,
+                            x2: q2.x,
+                            y2: q2.y,
+                            z2: q2.z,
+                            diameter_mm: strut_d,
+                        });
+                    }
+                }
             }
         }
     }
 
-    // Step 4: Contoured Skate / Beveled Raft (1.2 mm thick, 45° bevel, 1.8 mm margin).
+    // Contoured Skate / Beveled Raft (1.2 mm thick, 45° bevel, 1.8 mm margin).
     let raft_margin = 1.8;
     let mut r_min_x = f64::INFINITY;
     let mut r_max_x = f64::NEG_INFINITY;
@@ -510,10 +488,26 @@ pub fn generate_supports(
         z_lift_mm,
         body_clearance_mm: body_clearance,
         raft: RaftGeometry {
-            min_x: round2(r_min_x),
-            max_x: round2(r_max_x),
-            min_y: round2(r_min_y),
-            max_y: round2(r_max_y),
+            min_x: if r_min_x.is_finite() {
+                round2(r_min_x)
+            } else {
+                0.0
+            },
+            max_x: if r_max_x.is_finite() {
+                round2(r_max_x)
+            } else {
+                0.0
+            },
+            min_y: if r_min_y.is_finite() {
+                round2(r_min_y)
+            } else {
+                0.0
+            },
+            max_y: if r_max_y.is_finite() {
+                round2(r_max_y)
+            } else {
+                0.0
+            },
             thickness_mm: preset.raft_thickness_mm,
             bevel_deg: preset.raft_bevel_deg,
             margin_mm: raft_margin,
@@ -528,37 +522,250 @@ pub fn generate_supports(
     }
 }
 
-fn create_trunk(
+/// Tests 4 exit directions (1.6 mm out from the surface contact point) and returns the first
+/// neck point strictly outside the mesh with a clear exit segment.
+fn find_clear_neck(
+    collider: &MeshCollider,
+    tip: Vec3,
+    normal: Vec3,
+    model_center: Vec3,
+    z_base: f64,
+) -> Option<Vec3> {
+    let n = normal.normalize();
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    let n_down = Vec3::new(n.x, n.y, n.z - 1.0).normalize();
+    let rx = tip.x - model_center.x;
+    let ry = tip.y - model_center.y;
+    let r_len = (rx * rx + ry * ry).sqrt();
+    let radial_down = if r_len > 1e-3 {
+        Vec3::new(rx / r_len, ry / r_len, -0.7).normalize()
+    } else {
+        down
+    };
+
+    let neck_len = 1.6;
+    for dir in [n, n_down, down, radial_down] {
+        let neck = Vec3::new(
+            tip.x + dir.x * neck_len,
+            tip.y + dir.y * neck_len,
+            tip.z + dir.z * neck_len,
+        );
+        if neck.z < z_base + 0.5 {
+            continue;
+        }
+        if collider.is_point_inside_mesh(neck) {
+            continue;
+        }
+        let start = Vec3::new(
+            tip.x + dir.x * 0.25,
+            tip.y + dir.y * 0.25,
+            tip.z + dir.z * 0.25,
+        );
+        if collider.segment_clears_mesh(start, neck, 0.20) {
+            return Some(neck);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_tip_collision_free(
+    collider: &MeshCollider,
     trunks: &mut Vec<ParentTrunk>,
     tip: &SupportTip,
+    tip_idx: usize,
     z_base: f64,
     preset: &SupportPreset,
     body_clearance: f64,
+    model_center: Vec3,
+) -> Option<ChildBranch> {
+    let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
+    let is_anchor = tip.class == SupportClass::Anchor;
+    let branch_diam = match tip.class {
+        SupportClass::Micro => 0.72,
+        SupportClass::Light => 0.95,
+        SupportClass::Medium => 1.25,
+        SupportClass::Heavy | SupportClass::Anchor => 1.65,
+    };
+    let branch_r = branch_diam * 0.5;
+    let base_upper = if is_anchor {
+        (preset.shaft_diameter_mm * 1.45).max(1.50)
+    } else {
+        preset.shaft_diameter_mm
+    };
+    // Reserve clearance for worst-case +40% scaled trunk radius.
+    let trunk_clearance = base_upper * 0.5 * 1.40 + body_clearance;
+    let branch_clearance = branch_r + body_clearance;
+    let max_tan = 52.0_f64.to_radians().tan();
+
+    // 1. Prefer reusing an existing collision-free parent trunk within 12 mm XY.
+    let mut best_existing: Option<(usize, f64, f64)> = None;
+    for (idx, tr) in trunks.iter().enumerate() {
+        if tr.child_count >= 6 || neck.z <= tr.z_base + 2.5 {
+            continue;
+        }
+        let dx = neck.x - tr.top_x;
+        let dy = neck.y - tr.top_y;
+        let horiz = (dx * dx + dy * dy).sqrt();
+        if horiz > 12.0 {
+            continue;
+        }
+        let junc_z = (neck.z - (horiz * 0.85).max(1.8)).clamp(z_base + 0.8, neck.z - 0.6);
+        let dz = (neck.z - junc_z).max(0.1);
+        if horiz / dz > max_tan {
+            continue;
+        }
+        if junc_z > tr.top_z {
+            let ext_r = tr.upper_diameter_mm * 0.5 * 1.40 + body_clearance;
+            if !collider.vertical_drop_clear(tr.top_x, tr.top_y, junc_z, tr.top_z, ext_r) {
+                continue;
+            }
+        }
+        let junc = Vec3::new(tr.top_x, tr.top_y, junc_z);
+        if !collider.segment_clears_mesh(junc, neck, branch_clearance) {
+            continue;
+        }
+        if best_existing.is_none_or(|(_, bd, _)| horiz < bd) {
+            best_existing = Some((idx, horiz, junc_z));
+        }
+    }
+
+    if let Some((trunk_id, _, junc_z)) = best_existing {
+        let tr = &mut trunks[trunk_id];
+        tr.child_count += 1;
+        tr.top_z = tr.top_z.max(round2(junc_z));
+        if is_anchor {
+            tr.is_anchor = true;
+        }
+        return Some(ChildBranch {
+            tip_index: tip_idx,
+            trunk_id,
+            start_x: tr.top_x,
+            start_y: tr.top_y,
+            start_z: round2(junc_z),
+            mid_x: None,
+            mid_y: None,
+            mid_z: None,
+            end_x: tip.x,
+            end_y: tip.y,
+            end_z: tip.z,
+            diameter_mm: branch_diam,
+        });
+    }
+
+    // 2. Straight vertical trunk directly under neck if drop is completely clear.
+    if collider.vertical_drop_clear(neck.x, neck.y, neck.z, z_base, trunk_clearance) {
+        let junc_z = (neck.z - 1.5).max(z_base + 0.8);
+        let junc = Vec3::new(neck.x, neck.y, junc_z);
+        if collider.segment_clears_mesh(junc, neck, branch_clearance) {
+            let trunk_id = push_trunk(trunks, neck.x, neck.y, junc_z, z_base, preset, is_anchor);
+            return Some(ChildBranch {
+                tip_index: tip_idx,
+                trunk_id,
+                start_x: round2(neck.x),
+                start_y: round2(neck.y),
+                start_z: round2(junc_z),
+                mid_x: None,
+                mid_y: None,
+                mid_z: None,
+                end_x: tip.x,
+                end_y: tip.y,
+                end_z: tip.z,
+                diameter_mm: branch_diam,
+            });
+        }
+    }
+
+    // 3. Outward radial search for a clear external trunk + direct branch.
+    let out_ang = (neck.y - model_center.y).atan2(neck.x - model_center.x);
+    let radii = [3.0, 5.0, 7.5, 10.0, 13.0, 16.5, 20.0, 24.0];
+    let mut clear_drop_candidates: Vec<(f64, f64, f64)> = Vec::new();
+
+    for &r in &radii {
+        for step in 0..16 {
+            let ang = out_ang + TAU * (step as f64) / 16.0;
+            let tx = neck.x + r * ang.cos();
+            let ty = neck.y + r * ang.sin();
+            let junc_z = (neck.z - (r * 0.85).max(1.8)).clamp(z_base + 0.8, neck.z - 0.6);
+            if !collider.vertical_drop_clear(tx, ty, junc_z, z_base, trunk_clearance) {
+                continue;
+            }
+            let junc = Vec3::new(tx, ty, junc_z);
+            if collider.segment_clears_mesh(junc, neck, branch_clearance) {
+                let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, is_anchor);
+                return Some(ChildBranch {
+                    tip_index: tip_idx,
+                    trunk_id,
+                    start_x: round2(tx),
+                    start_y: round2(ty),
+                    start_z: round2(junc_z),
+                    mid_x: None,
+                    mid_y: None,
+                    mid_z: None,
+                    end_x: tip.x,
+                    end_y: tip.y,
+                    end_z: tip.z,
+                    diameter_mm: branch_diam,
+                });
+            }
+            clear_drop_candidates.push((tx, ty, junc_z));
+        }
+    }
+
+    // 4. 2-segment external elbow (junc -> elbow -> neck) around lower geometry.
+    for (tx, ty, junc_z) in clear_drop_candidates {
+        let elbow_z = (neck.z - 0.6).max(junc_z + 0.6);
+        let junc = Vec3::new(tx, ty, junc_z);
+        let elbow = Vec3::new(tx, ty, elbow_z);
+        if collider.vertical_drop_clear(tx, ty, elbow_z, z_base, trunk_clearance)
+            && collider.segment_clears_mesh(junc, elbow, branch_clearance)
+            && collider.segment_clears_mesh(elbow, neck, branch_clearance)
+        {
+            let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, is_anchor);
+            return Some(ChildBranch {
+                tip_index: tip_idx,
+                trunk_id,
+                start_x: round2(tx),
+                start_y: round2(ty),
+                start_z: round2(junc_z),
+                mid_x: Some(round2(elbow.x)),
+                mid_y: Some(round2(elbow.y)),
+                mid_z: Some(round2(elbow.z)),
+                end_x: tip.x,
+                end_y: tip.y,
+                end_z: tip.z,
+                diameter_mm: branch_diam,
+            });
+        }
+    }
+
+    // 5. No collision-free route found: discard tip rather than piercing the model.
+    None
+}
+
+fn push_trunk(
+    trunks: &mut Vec<ParentTrunk>,
+    x: f64,
+    y: f64,
+    top_z: f64,
+    z_base: f64,
+    preset: &SupportPreset,
+    is_anchor: bool,
 ) -> usize {
     let id = trunks.len();
-    // Push base slightly outward along horizontal normal so trunk respects body_clearance.
-    let n_horiz = (tip.nx * tip.nx + tip.ny * tip.ny).sqrt();
-    let (ox, oy) = if n_horiz > 0.25 && tip.z > z_base + 5.0 {
-        (
-            (tip.nx / n_horiz) * body_clearance * 0.5,
-            (tip.ny / n_horiz) * body_clearance * 0.5,
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    let bx = round2(tip.x + ox);
-    let by = round2(tip.y + oy);
+    let bx = round2(x);
+    let by = round2(y);
     trunks.push(ParentTrunk {
         id,
         base_x: bx,
         base_y: by,
         top_x: bx,
         top_y: by,
-        top_z: round2((tip.z - 2.0).max(z_base + 1.0)),
+        top_z: round2(top_z.max(z_base + 0.8)),
         z_base: round2(z_base),
         upper_diameter_mm: preset.shaft_diameter_mm,
         lower_diameter_mm: round2(preset.shaft_diameter_mm * 1.2),
-        is_anchor: tip.class == SupportClass::Anchor,
+        is_anchor,
         child_count: 1,
     });
     id

@@ -1,0 +1,149 @@
+use autosupporter::core::collision::MeshCollider;
+use autosupporter::core::mesh::{Mesh, Triangle, Vec3};
+use autosupporter::core::models::SupportPreset;
+use autosupporter::core::supports::generate_supports;
+
+fn add_box(tris: &mut Vec<Triangle>, min: Vec3, max: Vec3) {
+    let p000 = Vec3::new(min.x, min.y, min.z);
+    let p100 = Vec3::new(max.x, min.y, min.z);
+    let p110 = Vec3::new(max.x, max.y, min.z);
+    let p010 = Vec3::new(min.x, max.y, min.z);
+    let p001 = Vec3::new(min.x, min.y, max.z);
+    let p101 = Vec3::new(max.x, min.y, max.z);
+    let p111 = Vec3::new(max.x, max.y, max.z);
+    let p011 = Vec3::new(min.x, max.y, max.z);
+
+    // Bottom (-Z)
+    tris.push(Triangle { a: p000, b: p110, c: p100 });
+    tris.push(Triangle { a: p000, b: p010, c: p110 });
+    // Top (+Z)
+    tris.push(Triangle { a: p001, b: p101, c: p111 });
+    tris.push(Triangle { a: p001, b: p111, c: p011 });
+    // -Y
+    tris.push(Triangle { a: p000, b: p100, c: p101 });
+    tris.push(Triangle { a: p000, b: p101, c: p001 });
+    // +Y
+    tris.push(Triangle { a: p010, b: p111, c: p110 });
+    tris.push(Triangle { a: p010, b: p011, c: p111 });
+    // -X
+    tris.push(Triangle { a: p000, b: p001, c: p011 });
+    tris.push(Triangle { a: p000, b: p011, c: p010 });
+    // +X
+    tris.push(Triangle { a: p100, b: p110, c: p111 });
+    tris.push(Triangle { a: p100, b: p111, c: p101 });
+}
+
+#[test]
+fn two_tier_overhang_never_pierces_lower_geometry() {
+    let mut tris = Vec::new();
+    // Lower "leg/thigh" box: X[-6,6], Y[-6,6], Z[0,10] (lifted -> Z[4,14])
+    add_box(&mut tris, Vec3::new(-6.0, -6.0, 0.0), Vec3::new(6.0, 6.0, 10.0));
+    // Upper "belt/sword" overhang slab: X[-8,8], Y[-8,8], Z[18,22] (lifted -> Z[22,26])
+    add_box(&mut tris, Vec3::new(-8.0, -8.0, 18.0), Vec3::new(8.0, 8.0, 22.0));
+    let mesh = Mesh { triangles: tris };
+
+    let preset = SupportPreset {
+        estimated_mass_g: 28.0,
+        f_tilt: 0.90,
+        f_eta: 1.00,
+        f_mech: 1.05,
+        f_mass: 1.00,
+        tip_diameter_mm: 0.30,
+        tip_penetration_mm: 0.10,
+        shaft_diameter_mm: 1.00,
+        bracing_diameter_mm: 0.55,
+        bracing_trigger_height_mm: 9.1,
+        body_clearance_mm: 0.65,
+        cone_draft_angle_deg: 60.0,
+        bracing_spacing_mm: 8.0,
+        raft_thickness_mm: 1.20,
+        raft_bevel_deg: 45.0,
+        critical_overhang_angle_deg: 36.0,
+        anchor_density: "medium".to_string(),
+        suction_cup_warning: false,
+    };
+
+    let z_lift = 4.0;
+    let supports = generate_supports(&mesh, &preset, z_lift);
+    let lifted = mesh.oriented(0.0, 0.0, z_lift);
+    let collider = MeshCollider::new(&lifted, 2.0);
+
+    assert!(!supports.tips.is_empty(), "Expected generated tips");
+    assert!(supports.tips.len() <= 65, "Tip count should stay sparse: {}", supports.tips.len());
+
+    // At least one tip must support the upper slab overhang (Z >= 21.5)
+    assert!(
+        supports.tips.iter().any(|t| t.z >= 21.5),
+        "Expected at least one tip on upper overhang"
+    );
+
+    // Every trunk must clear the lower leg box with body_clearance
+    for tr in &supports.trunks {
+        assert!(
+            collider.vertical_drop_clear(
+                tr.base_x,
+                tr.base_y,
+                tr.top_z,
+                tr.z_base,
+                tr.upper_diameter_mm * 0.5 + 0.55
+            ),
+            "Trunk {} at ({}, {}) z={}..{} pierced mesh!",
+            tr.id,
+            tr.base_x,
+            tr.base_y,
+            tr.z_base,
+            tr.top_z
+        );
+    }
+
+    // Every branch / elbow segment must clear the mesh
+    for br in &supports.branches {
+        let tip = &supports.tips[br.tip_index];
+        let p_start = Vec3::new(br.start_x, br.start_y, br.start_z);
+        let p_neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
+        let r_clear = br.diameter_mm * 0.5 + 0.55;
+        if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {
+            let p_mid = Vec3::new(mx, my, mz);
+            assert!(
+                collider.segment_clears_mesh(p_start, p_mid, r_clear),
+                "Branch start->mid for tip {} pierced mesh!",
+                br.tip_index
+            );
+            assert!(
+                collider.segment_clears_mesh(p_mid, p_neck, r_clear),
+                "Branch mid->neck for tip {} pierced mesh!",
+                br.tip_index
+            );
+        } else {
+            assert!(
+                collider.segment_clears_mesh(p_start, p_neck, r_clear),
+                "Branch start->neck for tip {} pierced mesh!",
+                br.tip_index
+            );
+        }
+    }
+
+    // Every bracing strut must clear the mesh
+    for st in &supports.bracing {
+        assert!(
+            collider.segment_clears_mesh(
+                Vec3::new(st.x1, st.y1, st.z1),
+                Vec3::new(st.x2, st.y2, st.z2),
+                st.diameter_mm * 0.5 + 0.55
+            ),
+            "Bracing strut pierced mesh!"
+        );
+    }
+
+    // Micro/Light tips must use micro_sphere with shallow penetration
+    for tip in &supports.tips {
+        if matches!(
+            tip.class,
+            autosupporter::core::supports::SupportClass::Micro
+                | autosupporter::core::supports::SupportClass::Light
+        ) {
+            assert_eq!(tip.contact_shape, "micro_sphere");
+            assert!(tip.penetration_mm <= 0.10);
+        }
+    }
+}

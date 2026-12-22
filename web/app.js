@@ -288,20 +288,35 @@ async function syncModels3D(models) {
           );
         }
 
-        // 3. Child branches + color-coded tips
+        // 3. Child branches + elbows + tapered necks + micro-sphere tips
         for (const br of branches || []) {
           const tip = tips?.[br.tip_index];
           const mat = supportMats[tip?.class] || supportMats.light;
-          addSegmentMesh(
-            group,
-            new THREE.Vector3(br.start_x, br.start_z, -br.start_y),
-            new THREE.Vector3(br.end_x, br.end_z, -br.end_y),
-            br.diameter_mm * 0.5,
-            (tip?.tip_diameter_mm ?? 0.3) * 0.5,
-            mat,
-            m.id,
-            6,
-          );
+          const pStart = new THREE.Vector3(br.start_x, br.start_z, -br.start_y);
+          const pNeck = tip
+            ? new THREE.Vector3(tip.neck_x ?? br.end_x, tip.neck_z ?? br.end_z, -(tip.neck_y ?? br.end_y))
+            : new THREE.Vector3(br.end_x, br.end_z, -br.end_y);
+          const pTip = new THREE.Vector3(br.end_x, br.end_z, -br.end_y);
+          const rShaft = br.diameter_mm * 0.5;
+          const rTip = (tip?.tip_diameter_mm ?? 0.3) * 0.5;
+
+          if (br.mid_x != null && br.mid_y != null && br.mid_z != null) {
+            const pMid = new THREE.Vector3(br.mid_x, br.mid_z, -br.mid_y);
+            addSegmentMesh(group, pStart, pMid, rShaft, rShaft * 0.85, mat, m.id, 8);
+            addSegmentMesh(group, pMid, pNeck, rShaft * 0.85, rShaft * 0.65, mat, m.id, 8);
+          } else {
+            addSegmentMesh(group, pStart, pNeck, rShaft, rShaft * 0.65, mat, m.id, 8);
+          }
+
+          addSegmentMesh(group, pNeck, pTip, rShaft * 0.65, rTip, mat, m.id, 8);
+
+          if (tip?.contact_shape === "micro_sphere") {
+            const sphereR = ((tip.tip_diameter_mm ?? 0.3) + 0.08) * 0.5;
+            const bulb = new THREE.Mesh(new THREE.SphereGeometry(sphereR, 8, 6), mat);
+            bulb.position.copy(pTip);
+            bulb.userData.modelId = m.id;
+            group.add(bulb);
+          }
         }
 
         // 4. Thin selective cross-bracing

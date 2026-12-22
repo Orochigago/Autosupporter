@@ -1,4 +1,4 @@
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use crate::core::mesh::{Mesh, Triangle, Vec3};
 use crate::core::supports::GeneratedSupports;
@@ -56,7 +56,6 @@ fn push_tapered_segment(
             b: ring1[j],
             c: ring1[i],
         });
-        // Cap ends
         tris.push(Triangle {
             a: p0,
             b: ring0[j],
@@ -67,6 +66,46 @@ fn push_tapered_segment(
             b: ring1[i],
             c: ring1[j],
         });
+    }
+}
+
+/// Appends a UV sphere at `center` with `radius` for micro-sphere contact bulbs & smooth elbows.
+fn push_uv_sphere(
+    tris: &mut Vec<Triangle>,
+    center: Vec3,
+    radius: f64,
+    stacks: usize,
+    slices: usize,
+) {
+    if radius <= 1e-4 || stacks < 2 || slices < 3 {
+        return;
+    }
+    let pt = |phi: f64, theta: f64| {
+        let (sp, cp) = phi.sin_cos();
+        let (st, ct) = theta.sin_cos();
+        Vec3::new(
+            center.x + radius * sp * ct,
+            center.y + radius * sp * st,
+            center.z + radius * cp,
+        )
+    };
+    for i in 0..stacks {
+        let phi0 = PI * (i as f64) / (stacks as f64);
+        let phi1 = PI * ((i + 1) as f64) / (stacks as f64);
+        for j in 0..slices {
+            let theta0 = TAU * (j as f64) / (slices as f64);
+            let theta1 = TAU * ((j + 1) as f64) / (slices as f64);
+            let a = pt(phi0, theta0);
+            let b = pt(phi1, theta0);
+            let c = pt(phi1, theta1);
+            let d = pt(phi0, theta1);
+            if i != 0 {
+                tris.push(Triangle { a, b, c: d });
+            }
+            if i + 1 != stacks {
+                tris.push(Triangle { a: b, b: c, c: d });
+            }
+        }
     }
 }
 
@@ -90,7 +129,7 @@ pub fn build_supported_model_mesh(
             Vec3::new(foot.x, foot.y, h_raft),
             r_bot,
             r_top,
-            10,
+            12,
         );
     }
 
@@ -102,32 +141,38 @@ pub fn build_supported_model_mesh(
             Vec3::new(tr.top_x, tr.top_y, tr.top_z),
             tr.lower_diameter_mm * 0.5,
             tr.upper_diameter_mm * 0.5,
-            8,
+            10,
         );
     }
 
-    // 3. Child Branches & Tip Cones
+    // 3. Child Branches, Elbows, Tapered Necks & Micro-Sphere Contact Bulbs
     for br in &supports.branches {
         let tip = &supports.tips[br.tip_index];
         let p_start = Vec3::new(br.start_x, br.start_y, br.start_z);
-        let p_end = Vec3::new(br.end_x, br.end_y, br.end_z + tip.penetration_mm * 0.5);
+        let p_neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
+        let p_tip = Vec3::new(
+            tip.x - tip.nx * tip.penetration_mm * 0.5,
+            tip.y - tip.ny * tip.penetration_mm * 0.5,
+            tip.z - tip.nz * tip.penetration_mm * 0.5,
+        );
         let r_shaft = br.diameter_mm * 0.5;
         let r_tip = tip.tip_diameter_mm * 0.5;
 
-        // Split into angled branch up to 1.5 mm below tip + fine contact cone
-        let axis = p_end.minus(p_start);
-        let len = axis.length();
-        if len > 2.0 {
-            let neck_frac = (len - 1.5) / len;
-            let p_neck = Vec3::new(
-                p_start.x + axis.x * neck_frac,
-                p_start.y + axis.y * neck_frac,
-                p_start.z + axis.z * neck_frac,
-            );
-            push_tapered_segment(&mut tris, p_start, p_neck, r_shaft, r_shaft * 0.75, 6);
-            push_tapered_segment(&mut tris, p_neck, p_end, r_shaft * 0.75, r_tip, 6);
+        if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {
+            let p_mid = Vec3::new(mx, my, mz);
+            push_tapered_segment(&mut tris, p_start, p_mid, r_shaft, r_shaft * 0.85, 8);
+            push_uv_sphere(&mut tris, p_mid, r_shaft * 0.88, 5, 8);
+            push_tapered_segment(&mut tris, p_mid, p_neck, r_shaft * 0.85, r_shaft * 0.65, 8);
         } else {
-            push_tapered_segment(&mut tris, p_start, p_end, r_shaft, r_tip, 6);
+            push_tapered_segment(&mut tris, p_start, p_neck, r_shaft, r_shaft * 0.65, 8);
+        }
+
+        // Fine tapered neck break-point into tip
+        push_tapered_segment(&mut tris, p_neck, p_tip, r_shaft * 0.65, r_tip, 8);
+
+        if tip.contact_shape == "micro_sphere" {
+            let sphere_r = (tip.tip_diameter_mm + 0.08) * 0.5;
+            push_uv_sphere(&mut tris, p_tip, sphere_r, 6, 10);
         }
     }
 
@@ -139,7 +184,7 @@ pub fn build_supported_model_mesh(
             Vec3::new(st.x2, st.y2, st.z2),
             st.diameter_mm * 0.5,
             st.diameter_mm * 0.5,
-            6,
+            8,
         );
     }
 

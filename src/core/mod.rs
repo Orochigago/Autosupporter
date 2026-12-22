@@ -1,4 +1,5 @@
 pub mod calibration;
+pub mod collision;
 pub mod db;
 pub mod engine;
 pub mod mesh;
