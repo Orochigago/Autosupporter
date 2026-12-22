@@ -1,4 +1,4 @@
-use autosupporter::core::collision::MeshCollider;
+use autosupporter::core::collision::{MeshCollider, VoxelCollider};
 use autosupporter::core::mesh::{Mesh, Triangle, Vec3};
 use autosupporter::core::models::SupportPreset;
 use autosupporter::core::supports::generate_supports;
@@ -67,6 +67,7 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
     let supports = generate_supports(&mesh, &preset, z_lift);
     let lifted = mesh.oriented(0.0, 0.0, z_lift);
     let collider = MeshCollider::new(&lifted, 2.0);
+    let voxel_collider = VoxelCollider::from_mesh_lifted(&mesh, z_lift);
 
     assert!(!supports.tips.is_empty(), "Expected generated tips");
     assert!(supports.tips.len() <= 65, "Tip count should stay sparse: {}", supports.tips.len());
@@ -96,7 +97,7 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         );
     }
 
-    // Every branch / elbow segment must clear the mesh
+    // Every branch / elbow segment must clear the mesh and stay short (<= 15 mm)
     for br in &supports.branches {
         let tip = &supports.tips[br.tip_index];
         let p_start = Vec3::new(br.start_x, br.start_y, br.start_z);
@@ -104,19 +105,25 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         let r_clear = br.diameter_mm * 0.5 + 0.55;
         if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {
             let p_mid = Vec3::new(mx, my, mz);
+            assert!(p_start.minus(p_mid).length() <= 15.0);
+            assert!(p_mid.minus(p_neck).length() <= 15.0);
             assert!(
-                collider.segment_clears_mesh(p_start, p_mid, r_clear),
+                collider.segment_clears_mesh(p_start, p_mid, r_clear)
+                    && voxel_collider.segment_clears_mesh(p_start, p_mid, r_clear),
                 "Branch start->mid for tip {} pierced mesh!",
                 br.tip_index
             );
             assert!(
-                collider.segment_clears_mesh(p_mid, p_neck, r_clear),
+                collider.segment_clears_mesh(p_mid, p_neck, r_clear)
+                    && voxel_collider.segment_clears_mesh(p_mid, p_neck, r_clear),
                 "Branch mid->neck for tip {} pierced mesh!",
                 br.tip_index
             );
         } else {
+            assert!(p_start.minus(p_neck).length() <= 15.0);
             assert!(
-                collider.segment_clears_mesh(p_start, p_neck, r_clear),
+                collider.segment_clears_mesh(p_start, p_neck, r_clear)
+                    && voxel_collider.segment_clears_mesh(p_start, p_neck, r_clear),
                 "Branch start->neck for tip {} pierced mesh!",
                 br.tip_index
             );

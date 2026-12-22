@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::collision::MeshCollider;
+use crate::core::collision::VoxelCollider;
 use crate::core::mesh::{Mesh, Vec3};
 use crate::core::models::SupportPreset;
 
@@ -322,11 +322,11 @@ pub fn generate_supports(
     let true_islands = detect_true_islands(oriented_at_floor, z_lift_mm);
     let detected_islands = true_islands.len();
 
-    let lifted_collider_mesh = oriented_at_floor
-        .decimated_for_search(800_000)
-        .oriented(0.0, 0.0, z_lift_mm);
-    let collider = MeshCollider::new(&lifted_collider_mesh, 2.0);
-    let bounds = lifted_collider_mesh.bounds();
+    let collider = VoxelCollider::from_mesh_lifted(oriented_at_floor, z_lift_mm);
+    let raw_bounds = oriented_at_floor.bounds();
+    let mut bounds = raw_bounds.clone();
+    bounds.min.z += z_lift_mm;
+    bounds.max.z += z_lift_mm;
     let nz_threshold = -preset.critical_overhang_angle_deg.to_radians().sin();
     let body_clearance = preset.body_clearance_mm.max(0.65);
     let z_base = preset.raft_thickness_mm;
@@ -814,7 +814,7 @@ pub fn generate_supports(
 
 /// Tests 8 exit directions at lengths [1.5, 1.1] mm and returns the first clear neck strictly outside the mesh.
 fn find_clear_neck(
-    collider: &MeshCollider,
+    collider: &VoxelCollider,
     tip: Vec3,
     normal: Vec3,
     model_center: Vec3,
@@ -835,7 +835,8 @@ fn find_clear_neck(
     let diag3 = Vec3::new((base_ang + 1.571).cos(), (base_ang + 1.571).sin(), -0.7).normalize();
     let diag4 = Vec3::new((base_ang - 1.571).cos(), (base_ang - 1.571).sin(), -0.7).normalize();
 
-    let clearance = if is_micro { 0.15 } else { 0.20 };
+    let clearance = if is_micro { 0.22 } else { 0.28 };
+    let neck_sphere = if is_micro { 0.32 } else { 0.42 };
     for neck_len in [1.5, 1.1] {
         for dir in [n, n_down, down, radial_down, diag1, diag2, diag3, diag4] {
             let neck = Vec3::new(
@@ -846,15 +847,15 @@ fn find_clear_neck(
             if neck.z < z_base + 0.5 {
                 continue;
             }
-            if collider.is_point_inside_mesh(neck) {
+            if !collider.sphere_clears(neck, neck_sphere) {
                 continue;
             }
             let start = Vec3::new(
-                tip.x + dir.x * 0.25,
-                tip.y + dir.y * 0.25,
-                tip.z + dir.z * 0.25,
+                tip.x + dir.x * 0.55,
+                tip.y + dir.y * 0.55,
+                tip.z + dir.z * 0.55,
             );
-            if collider.segment_clears_mesh(start, neck, clearance) {
+            if collider.segment_clears_mesh(neck, start, clearance) {
                 return Some(neck);
             }
         }
@@ -864,7 +865,7 @@ fn find_clear_neck(
 
 #[allow(clippy::too_many_arguments)]
 fn route_tip_collision_free(
-    collider: &MeshCollider,
+    collider: &VoxelCollider,
     trunks: &mut Vec<ParentTrunk>,
     tip: &SupportTip,
     tip_idx: usize,
@@ -890,23 +891,30 @@ fn route_tip_collision_free(
     };
     let trunk_clearance = base_upper * 0.5 * 1.40 + trunk_pad;
     let branch_clearance = branch_r + branch_pad;
-    let max_tan = 54.0_f64.to_radians().tan();
+    let max_tan = 50.0_f64.to_radians().tan();
 
-    // 1. Prefer reusing an existing collision-free parent trunk within 13 mm XY.
+    // 1. Prefer reusing an existing collision-free parent trunk within 10 mm XY and <= 14 mm branch length.
+    let j_min = z_base + 1.0;
+    let j_max = neck.z - 0.8;
     let mut best_existing: Option<(usize, f64, f64)> = None;
-    for (idx, tr) in trunks.iter().enumerate() {
-        if tr.child_count >= 6 || neck.z <= tr.z_base + 2.5 {
-            continue;
-        }
-        let dx = neck.x - tr.top_x;
-        let dy = neck.y - tr.top_y;
-        let horiz = (dx * dx + dy * dy).sqrt();
-        if horiz > 13.0 {
-            continue;
-        }
-        let junc_z = (neck.z - (horiz * 0.85).max(1.8)).clamp(z_base + 0.8, neck.z - 0.6);
+    if j_min <= j_max {
+        for (idx, tr) in trunks.iter().enumerate() {
+            if tr.child_count >= 6 || neck.z <= tr.z_base + 2.5 {
+                continue;
+            }
+            let dx = neck.x - tr.top_x;
+            let dy = neck.y - tr.top_y;
+            let horiz = (dx * dx + dy * dy).sqrt();
+            if horiz > 10.0 {
+                continue;
+            }
+            let junc_z = (neck.z - (horiz * 0.95).max(1.8)).clamp(j_min, j_max);
         let dz = (neck.z - junc_z).max(0.1);
         if horiz / dz > max_tan {
+            continue;
+        }
+        let junc = Vec3::new(tr.top_x, tr.top_y, junc_z);
+        if junc.minus(neck).length() > 14.0 {
             continue;
         }
         if junc_z > tr.top_z {
@@ -915,12 +923,12 @@ fn route_tip_collision_free(
                 continue;
             }
         }
-        let junc = Vec3::new(tr.top_x, tr.top_y, junc_z);
         if !collider.segment_clears_mesh(junc, neck, branch_clearance) {
             continue;
         }
-        if best_existing.is_none_or(|(_, bd, _)| horiz < bd) {
-            best_existing = Some((idx, horiz, junc_z));
+            if best_existing.is_none_or(|(_, bd, _)| horiz < bd) {
+                best_existing = Some((idx, horiz, junc_z));
+            }
         }
     }
 
@@ -970,70 +978,90 @@ fn route_tip_collision_free(
         }
     }
 
-    // 3. Outward radial search for a clear external trunk + direct branch.
+    // 3. Outward radial search for a tall vertical trunk + short external branch (<= 14.5 mm).
     let out_ang = (neck.y - model_center.y).atan2(neck.x - model_center.x);
-    let radii = [2.5, 4.5, 7.0, 10.0, 13.5, 17.5, 22.0, 27.0];
-    let mut clear_drop_candidates: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let radii = [2.0, 3.5, 5.0, 6.5, 8.5, 10.5];
+    if j_min <= j_max {
+        for &r in &radii {
+            for step in 0..16 {
+                let ang = out_ang + TAU * (step as f64) / 16.0;
+                let tx = neck.x + r * ang.cos();
+                let ty = neck.y + r * ang.sin();
+                let junc_z = (neck.z - (r * 1.05).max(1.8)).clamp(j_min, j_max);
+            let junc = Vec3::new(tx, ty, junc_z);
+            if junc.minus(neck).length() > 14.5 {
+                continue;
+            }
+            if !collider.vertical_drop_clear(tx, ty, junc_z, z_base, trunk_clearance) {
+                continue;
+            }
+            if collider.segment_clears_mesh(junc, neck, branch_clearance) {
+                let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, is_anchor);
+                    return Some(ChildBranch {
+                        tip_index: tip_idx,
+                        trunk_id,
+                        start_x: round2(tx),
+                        start_y: round2(ty),
+                        start_z: round2(junc_z),
+                        mid_x: None,
+                        mid_y: None,
+                        mid_z: None,
+                        end_x: tip.x,
+                        end_y: tip.y,
+                        end_z: tip.z,
+                        diameter_mm: branch_diam,
+                    });
+                }
+            }
+        }
+    }
 
-    for &r in &radii {
+    // 4. Multi-height 2-segment external elbow (tall trunk -> elbow -> short branch <= 13 mm).
+    let elbow_radii = [3.0, 5.0, 7.5, 10.0, 12.5];
+    let trunk_top_max = (neck.z - 1.2).max(z_base + 1.0);
+    let trunk_top_z = (neck.z - 3.5).clamp(z_base + 1.0, trunk_top_max);
+    let e_min = trunk_top_z + 0.4;
+    let e_max = neck.z - 0.5;
+    if e_min > e_max {
+        return None;
+    }
+    for &r in &elbow_radii {
         for step in 0..16 {
             let ang = out_ang + TAU * (step as f64) / 16.0;
             let tx = neck.x + r * ang.cos();
             let ty = neck.y + r * ang.sin();
-            let junc_z = (neck.z - (r * 0.85).max(1.8)).clamp(z_base + 0.8, neck.z - 0.6);
-            if !collider.vertical_drop_clear(tx, ty, junc_z, z_base, trunk_clearance) {
+            if !collider.vertical_drop_clear(tx, ty, trunk_top_z, z_base, trunk_clearance) {
                 continue;
             }
-            let junc = Vec3::new(tx, ty, junc_z);
-            if collider.segment_clears_mesh(junc, neck, branch_clearance) {
-                let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, is_anchor);
-                return Some(ChildBranch {
-                    tip_index: tip_idx,
-                    trunk_id,
-                    start_x: round2(tx),
-                    start_y: round2(ty),
-                    start_z: round2(junc_z),
-                    mid_x: None,
-                    mid_y: None,
-                    mid_z: None,
-                    end_x: tip.x,
-                    end_y: tip.y,
-                    end_z: tip.z,
-                    diameter_mm: branch_diam,
-                });
-            }
-            clear_drop_candidates.push((tx, ty, junc_z, r));
-        }
-    }
-
-    // 4. Multi-height 2-segment external elbow (junc -> elbow -> neck) around lower geometry.
-    for (tx, ty, junc_z, r) in clear_drop_candidates {
-        for dz_off in [r * 0.65, r * 0.95, 2.5, 1.2] {
-            let elbow_z = (neck.z - dz_off).clamp(z_base + 1.0, neck.z - 0.4);
-            if elbow_z <= junc_z + 0.4 {
-                continue;
-            }
-            let junc = Vec3::new(tx, ty, junc_z);
-            let elbow = Vec3::new(tx, ty, elbow_z);
-            if collider.vertical_drop_clear(tx, ty, elbow_z, z_base, trunk_clearance)
-                && collider.segment_clears_mesh(junc, elbow, branch_clearance)
-                && collider.segment_clears_mesh(elbow, neck, branch_clearance)
-            {
-                let trunk_id = push_trunk(trunks, tx, ty, junc_z, z_base, preset, is_anchor);
-                return Some(ChildBranch {
-                    tip_index: tip_idx,
-                    trunk_id,
-                    start_x: round2(tx),
-                    start_y: round2(ty),
-                    start_z: round2(junc_z),
-                    mid_x: Some(round2(elbow.x)),
-                    mid_y: Some(round2(elbow.y)),
-                    mid_z: Some(round2(elbow.z)),
-                    end_x: tip.x,
-                    end_y: tip.y,
-                    end_z: tip.z,
-                    diameter_mm: branch_diam,
-                });
+            let junc = Vec3::new(tx, ty, trunk_top_z);
+            for dz_off in [2.2, 1.4, 0.8] {
+                let elbow_z = (neck.z - dz_off).clamp(e_min, e_max);
+                if elbow_z <= trunk_top_z + 0.2 {
+                    continue;
+                }
+                let elbow = Vec3::new(tx, ty, elbow_z);
+                if elbow.minus(neck).length() > 13.0 {
+                    continue;
+                }
+                if collider.segment_clears_mesh(junc, elbow, branch_clearance)
+                    && collider.segment_clears_mesh(elbow, neck, branch_clearance)
+                {
+                    let trunk_id = push_trunk(trunks, tx, ty, trunk_top_z, z_base, preset, is_anchor);
+                    return Some(ChildBranch {
+                        tip_index: tip_idx,
+                        trunk_id,
+                        start_x: round2(tx),
+                        start_y: round2(ty),
+                        start_z: round2(trunk_top_z),
+                        mid_x: Some(round2(elbow.x)),
+                        mid_y: Some(round2(elbow.y)),
+                        mid_z: Some(round2(elbow.z)),
+                        end_x: tip.x,
+                        end_y: tip.y,
+                        end_z: tip.z,
+                        diameter_mm: branch_diam,
+                    });
+                }
             }
         }
     }
