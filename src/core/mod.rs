@@ -5,6 +5,8 @@ pub mod mesh;
 pub mod models;
 pub mod orient;
 pub mod plate;
+pub mod satellite;
 pub mod slicer;
+pub mod support_mesh;
 pub mod supports;
 pub mod validators;
