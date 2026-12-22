@@ -25,7 +25,7 @@ impl Vec3 {
         Self { x, y, z }
     }
 
-    pub fn sub(self, other: Self) -> Self {
+    pub fn minus(self, other: Self) -> Self {
         Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
     }
 
@@ -75,11 +75,11 @@ pub struct Triangle {
 
 impl Triangle {
     pub fn normal(self) -> Vec3 {
-        self.b.sub(self.a).cross(self.c.sub(self.a)).normalize()
+        self.b.minus(self.a).cross(self.c.minus(self.a)).normalize()
     }
 
     pub fn area(self) -> f64 {
-        0.5 * self.b.sub(self.a).cross(self.c.sub(self.a)).length()
+        0.5 * self.b.minus(self.a).cross(self.c.minus(self.a)).length()
     }
 
     pub fn centroid(self) -> Vec3 {

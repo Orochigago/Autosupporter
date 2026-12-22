@@ -139,7 +139,7 @@ async fn plate_upload_orient_support_and_delete_flow() {
     assert_eq!(payload["plate"]["models"].as_array().unwrap().len(), 1);
     let model = &payload["plate"]["models"][0];
     let model_id = model["id"].as_str().unwrap().to_string();
-    assert!(model["supports"]["pillars"].as_array().unwrap().len() >= 1);
+    assert!(!model["supports"]["pillars"].as_array().unwrap().is_empty());
     assert!(payload["plate"]["last_triangulation"]["exposure"]["normal_exposure_s"]
         .as_f64()
         .unwrap()
