@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Autosupporter — MSLA Triangulation Bench</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Vai ai risultati</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">Autosupporter</span>
+          <span class="brand-sub">MSLA physics triangulation</span>
+        </div>
+        <div class="topbar-meta">
+          <span id="health-pill" class="meta-text">Loading registry</span>
+          <span class="meta-sep" aria-hidden="true">/</span>
+          <span class="meta-text">SDCP v3.0</span>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="workbench">
+      <aside class="rail" aria-label="Parametri di triangolazione">
+        <section class="panel">
+          <div class="panel-head">
+            <h1 class="panel-title">Configurazione stampa</h1>
+            <span id="confidence-badge" class="tier-text">estimated</span>
+          </div>
+
+          <form id="triangulate-form" class="form-stack" novalidate>
+            <div class="field">
+              <label for="printer-select">Stampante</label>
+              <select id="printer-select" name="printer_id"></select>
+            </div>
+
+            <div class="field">
+              <label for="resin-select">Resina</label>
+              <select id="resin-select" name="resin_id"></select>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="ambient-temp">Temperatura (°C)</label>
+                <input id="ambient-temp" type="number" step="0.5" min="5" max="45" value="22.0" />
+              </div>
+              <div class="field">
+                <label for="layer-height">Layer (mm)</label>
+                <input id="layer-height" type="number" step="0.01" min="0.01" max="0.20" value="0.05" />
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="volume-cm3">Volume (cm³)</label>
+                <input id="volume-cm3" type="number" step="1" min="0.1" value="48" />
+              </div>
+              <div class="field">
+                <label for="max-area-mm2">Area max (mm²)</label>
+                <input id="max-area-mm2" type="number" step="10" min="1" value="1850" />
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="height-mm">Altezza Z (mm)</label>
+                <input id="height-mm" type="number" step="1" min="0.1" value="84" />
+              </div>
+              <div class="field">
+                <label for="k-macchina">k_macchina</label>
+                <input id="k-macchina" type="number" step="0.01" min="0.5" max="2.0" value="1.00" />
+              </div>
+            </div>
+
+            <div class="toggle-list">
+              <label class="toggle-row" for="is-multi-plate">
+                <input id="is-multi-plate" type="checkbox" />
+                <span>Piastra multipla (alta suzione)</span>
+              </label>
+              <label class="toggle-row" for="has-cavities">
+                <input id="has-cavities" type="checkbox" />
+                <span>Cavità chiuse rilevate</span>
+              </label>
+              <label class="toggle-row" for="vat-preheated">
+                <input id="vat-preheated" type="checkbox" />
+                <span>Vaschetta preriscaldata</span>
+              </label>
+            </div>
+
+            <div id="form-error" class="inline-error" role="alert" hidden></div>
+
+            <button id="run-btn" type="submit" class="btn-primary">
+              Calcola profilo
+            </button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Loop adattivo k_macchina</h2>
+            <span id="cal-samples" class="meta-text">0 campioni</span>
+          </div>
+          <p class="hint-text">Aggiorna il fattore locale dopo la stampa di prova.</p>
+          <div class="feedback-grid">
+            <button type="button" class="btn-secondary" data-feedback="ok">Stampa OK</button>
+            <button type="button" class="btn-secondary" data-feedback="soft_detail">Dettaglio morbido</button>
+            <button type="button" class="btn-secondary" data-feedback="delamination">Delaminazione</button>
+            <button type="button" class="btn-secondary" data-feedback="plate_detachment">Distacco piatto</button>
+          </div>
+          <p id="cal-note" class="meta-note" aria-live="polite"></p>
+        </section>
+      </aside>
+
+      <section class="canvas" aria-label="Risultati triangolazione">
+        <div class="kpi-row">
+          <article class="kpi-card">
+            <span class="kpi-label">Esposizione normale</span>
+            <strong id="kpi-exposure" class="kpi-value">-- s</strong>
+            <span id="kpi-exposure-src" class="kpi-sub">--</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Forza peel Stefan</span>
+            <strong id="kpi-peel" class="kpi-value">-- kgf</strong>
+            <span id="kpi-peel-n" class="kpi-sub">-- N</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Velocità lift</span>
+            <strong id="kpi-lift" class="kpi-value">-- mm/min</strong>
+            <span id="kpi-visc" class="kpi-sub">-- mPa·s</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Massa stimata</span>
+            <strong id="kpi-mass" class="kpi-value">-- g</strong>
+            <span id="kpi-angle" class="kpi-sub">Angolo critico --°</span>
+          </article>
+        </div>
+
+        <section class="panel moment-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Curva di esposizione e carico di distacco</h2>
+            <span id="occupancy-label" class="meta-text">Occupazione piatto --%</span>
+          </div>
+          <div class="chart-wrap">
+            <svg id="jacobs-chart" viewBox="0 0 640 220" role="img" aria-label="Curva esposizione per spessore layer"></svg>
+          </div>
+          <div class="peel-meter">
+            <div class="peel-meter-head">
+              <span>Carico idraulico rispetto al tetto film</span>
+              <span id="peel-meter-val" class="mono">--</span>
+            </div>
+            <div class="peel-track">
+              <div id="peel-fill" class="peel-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </section>
+
+        <div class="split-tables">
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Profilo Tilt Release e termica</h2>
+            </div>
+            <table class="spec-table">
+              <tbody id="peel-table-body"></tbody>
+            </table>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Preset supporti</h2>
+            </div>
+            <table class="spec-table">
+              <tbody id="support-table-body"></tbody>
+            </table>
+          </section>
+        </div>
+
+        <div class="split-tables">
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Diagnostica e campi stimati</h2>
+            </div>
+            <ul id="diagnostics-list" class="diag-list"></ul>
+            <details class="todo-details">
+              <summary>Campi stimati e TODO(hw)</summary>
+              <ul id="todos-list" class="todo-list"></ul>
+            </details>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Invio SDCP v3.0 (stima LAN)</h2>
+            </div>
+            <div class="sdcp-form">
+              <div class="field-row">
+                <div class="field">
+                  <label for="sdcp-ip">IP statico (fallback UDP 3000)</label>
+                  <input id="sdcp-ip" type="text" placeholder="192.168.1.50" value="192.168.1.50" />
+                </div>
+                <div class="field">
+                  <label for="sdcp-size-mb">Dimensione file (MB)</label>
+                  <input id="sdcp-size-mb" type="number" step="10" min="1" value="240" />
+                </div>
+              </div>
+              <button id="sdcp-estimate-btn" type="button" class="btn-secondary">Stima trasferimento 8 MB/s</button>
+              <div id="sdcp-output" class="sdcp-output"></div>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
