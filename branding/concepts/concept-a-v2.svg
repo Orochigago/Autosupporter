@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept A v2 (A-Strut)</title>
+  <g fill="#000000" fill-rule="evenodd">
+    <!-- Architectural A with crisp apex notch and inner central support strut -->
+    <path d="
+      M 110 30
+      L 146 30
+      L 208 190
+      L 174 190
+      L 158 148
+      L 140 148
+      L 140 190
+      L 116 190
+      L 116 148
+      L 98 148
+      L 82 190
+      L 48 190
+      Z
+      M 128 70
+      L 108 122
+      L 148 122
+      Z
+    "/>
+    <!-- Flat 0.5mm structural raft slab -->
+    <rect x="28" y="206" width="200" height="22" rx="11"/>
+  </g>
+</svg>

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept B (Anchor Fork)</title>
+  <g fill="#000000">
+    <!-- Suspended overhang island / triangulated model wedge -->
+    <polygon points="128,128 54,44 202,44"/>
+    <!-- Y-branching support tree rising from build plate -->
+    <path d="
+      M 112 200
+      L 112 150
+      L 56 90
+      Q 48 81 57 72
+      Q 66 63 75 72
+      L 128 128
+      L 181 72
+      Q 190 63 199 72
+      Q 208 81 200 90
+      L 144 150
+      L 144 200
+      Z
+    "/>
+    <!-- Continuous flat raft base -->
+    <rect x="34" y="206" width="188" height="22" rx="11"/>
+  </g>
+</svg>

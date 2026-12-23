@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept A (A-Strut)</title>
+  <g fill="#000000" fill-rule="evenodd">
+    <!-- Unified A-frame with truss negative space and flared base legs -->
+    <path d="
+      M 111 26
+      L 145 26
+      L 202 184
+      L 216 184
+      L 216 202
+      L 164 202
+      L 164 184
+      L 172 184
+      L 158 144
+      L 98 144
+      L 84 184
+      L 92 184
+      L 92 202
+      L 40 202
+      L 40 184
+      L 54 184
+      Z
+      M 128 66
+      L 108 122
+      L 148 122
+      Z
+    "/>
+    <!-- Precision structural raft slab underneath (0.5mm metaphor) -->
+    <rect x="28" y="212" width="200" height="20" rx="10"/>
+  </g>
+</svg>

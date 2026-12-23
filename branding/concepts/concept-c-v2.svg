@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept C v2 (Truss-A Emblem)</title>
+  <g fill="#000000" fill-rule="evenodd">
+    <!-- Precision chamfered tile / build plate -->
+    <path d="
+      M 62 24
+      L 194 24
+      L 232 62
+      L 232 194
+      L 194 232
+      L 62 232
+      L 24 194
+      L 24 62
+      Z
+      M 114 60
+      L 142 60
+      L 188 180
+      L 158 180
+      L 148 152
+      L 108 152
+      L 98 180
+      L 68 180
+      Z
+      M 128 96
+      L 116 130
+      L 140 130
+      Z
+      M 71 190
+      L 185 190
+      A 7 7 0 0 1 185 204
+      L 71 204
+      A 7 7 0 0 1 71 190
+      Z
+    "/>
+  </g>
+</svg>

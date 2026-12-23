@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter Logo (Small)</title>
+  <g fill="#000000" fill-rule="evenodd">
+    <path d="
+      M 106 24
+      L 150 24
+      L 216 184
+      L 174 184
+      L 159 144
+      L 142 144
+      L 142 184
+      L 114 184
+      L 114 144
+      L 97 144
+      L 82 184
+      L 40 184
+      Z
+      M 128 68
+      L 109 116
+      L 147 116
+      Z
+    "/>
+    <rect x="22" y="202" width="212" height="30" rx="15"/>
+  </g>
+</svg>

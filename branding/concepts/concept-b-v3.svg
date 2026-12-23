@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept B v3 (Tilt-Support)</title>
+  <g fill="#000000">
+    <!-- Auto-oriented model slab rotated cleanly at -15° around (128, 92) -->
+    <g transform="rotate(-15 128 92)">
+      <rect x="36" y="72" width="184" height="36" rx="4"/>
+    </g>
+    <!-- Short left tapered support pillar -->
+    <polygon points="60,180 92,180 87,130 65,130"/>
+    <!-- Tall right tapered support pillar -->
+    <polygon points="156,180 188,180 183,104 161,104"/>
+    <!-- Structural cross-brace linking both pillars (clean parallel edges) -->
+    <polygon points="82,166 82,146 168,123 168,143"/>
+    <!-- Continuous flat raft base -->
+    <rect x="28" y="190" width="200" height="22" rx="11"/>
+  </g>
+</svg>

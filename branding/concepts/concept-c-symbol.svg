@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Autosupporter — Concept C (Tri-Anchor)</title>
+  <g fill="#000000" fill-rule="evenodd">
+    <!-- Chamfered build-plate emblem with negative-space overhang + branching anchor -->
+    <path d="
+      M 58 28
+      L 198 28
+      L 228 58
+      L 228 198
+      L 198 228
+      L 58 228
+      L 28 198
+      L 28 58
+      Z
+      M 74 72
+      L 182 72
+      L 182 96
+      L 140 132
+      L 140 166
+      L 180 166
+      L 180 190
+      L 76 190
+      L 76 166
+      L 116 166
+      L 116 132
+      L 74 96
+      Z
+    "/>
+  </g>
+</svg>

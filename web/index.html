@@ -4,6 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Autosupporter — MSLA Plate</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/styles.css" />
     <script type="importmap">
       {
@@ -18,7 +21,12 @@
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
+        <svg class="brand-mark" viewBox="0 0 256 256" width="20" height="20" aria-hidden="true">
+          <g fill="currentColor" fill-rule="evenodd">
+            <path d="M 110 28 L 146 28 L 208 188 L 174 188 L 158 146 L 140 146 L 140 188 L 116 188 L 116 146 L 98 146 L 82 188 L 48 188 Z M 128 68 L 108 120 L 148 120 Z"/>
+            <rect x="28" y="204" width="200" height="22" rx="11"/>
+          </g>
+        </svg>
         <span class="brand-name">Autosupporter</span>
         <span id="sidecar-status" class="brand-meta">Caricamento...</span>
       </div>
