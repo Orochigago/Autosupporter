@@ -10,10 +10,12 @@ axum = "0.8"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tao = "0.38.0"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
 tower-http = { version = "0.6", features = ["fs"] }
+wry = "0.58.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
