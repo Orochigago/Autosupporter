@@ -182,25 +182,31 @@ pub fn build_supported_model_mesh(
         let p_start = Vec3::new(br.start_x, br.start_y, br.start_z);
         let p_neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
         let p_tip = Vec3::new(
-            tip.x - tip.nx * tip.penetration_mm * 0.5,
-            tip.y - tip.ny * tip.penetration_mm * 0.5,
-            tip.z - tip.nz * tip.penetration_mm * 0.5,
+            tip.x - tip.nx * tip.penetration_mm,
+            tip.y - tip.ny * tip.penetration_mm,
+            tip.z - tip.nz * tip.penetration_mm,
         );
         let r_shaft = br.diameter_mm * 0.5;
         let r_tip = tip.tip_diameter_mm * 0.5;
+        let neck_ratio = match tip.class {
+            crate::core::supports::SupportClass::Anchor
+            | crate::core::supports::SupportClass::Heavy
+            | crate::core::supports::SupportClass::Medium => 0.72,
+            _ => 0.65,
+        };
 
         if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {
             let p_mid = Vec3::new(mx, my, mz);
             push_tapered_segment(&mut tris, p_start, p_mid, r_shaft, r_shaft * 0.85, 8);
             push_uv_sphere(&mut tris, p_mid, r_shaft * 0.88, 5, 8);
-            push_tapered_segment(&mut tris, p_mid, p_neck, r_shaft * 0.85, r_shaft * 0.65, 8);
+            push_tapered_segment(&mut tris, p_mid, p_neck, r_shaft * 0.85, r_shaft * neck_ratio, 8);
         } else {
-            push_tapered_segment(&mut tris, p_start, p_neck, r_shaft, r_shaft * 0.65, 8);
+            push_tapered_segment(&mut tris, p_start, p_neck, r_shaft, r_shaft * neck_ratio, 8);
         }
 
         // Smooth joint sphere at neck transition + fine tapered neck break-point into tip
-        push_uv_sphere(&mut tris, p_neck, r_shaft * 0.66, 5, 8);
-        push_tapered_segment(&mut tris, p_neck, p_tip, r_shaft * 0.65, r_tip, 8);
+        push_uv_sphere(&mut tris, p_neck, r_shaft * (neck_ratio + 0.01), 5, 8);
+        push_tapered_segment(&mut tris, p_neck, p_tip, r_shaft * neck_ratio, r_tip, 8);
 
         if tip.contact_shape == "micro_sphere" {
             let sphere_r = (tip.tip_diameter_mm + 0.08) * 0.5;

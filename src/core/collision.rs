@@ -448,4 +448,51 @@ impl VoxelCollider {
         }
         true
     }
+
+    /// Counts occupied surface voxels inside a vertical cylinder above `p`
+    /// (`dz` in `[dz_min, dz_max]`, horizontal radius `radius`).
+    /// Used to distinguish heavy limbs/hems/torsos from razor-thin hair curls or hooks.
+    pub fn count_occupied_above(&self, p: Vec3, radius: f64, dz_min: f64, dz_max: f64) -> usize {
+        let inv = 1.0 / self.voxel_size;
+        let r = radius.max(0.1);
+        let r2 = r * r;
+
+        let x0 = ((p.x - r - self.origin.x) * inv).floor().max(0.0) as isize;
+        let x1 = ((p.x + r - self.origin.x) * inv)
+            .floor()
+            .min((self.nx - 1) as f64) as isize;
+        let y0 = ((p.y - r - self.origin.y) * inv).floor().max(0.0) as isize;
+        let y1 = ((p.y + r - self.origin.y) * inv)
+            .floor()
+            .min((self.ny - 1) as f64) as isize;
+        let z0 = ((p.z + dz_min - self.origin.z) * inv).floor().max(0.0) as isize;
+        let z1 = ((p.z + dz_max - self.origin.z) * inv)
+            .floor()
+            .min((self.nz - 1) as f64) as isize;
+
+        if x0 > x1 || y0 > y1 || z0 > z1 {
+            return 0;
+        }
+
+        let mut count = 0usize;
+        for iz in z0..=z1 {
+            let iz_u = iz as usize;
+            for iy in y0..=y1 {
+                let cy = self.origin.y + (iy as f64 + 0.5) * self.voxel_size;
+                let dy = cy - p.y;
+                let dy2 = dy * dy;
+                if dy2 > r2 {
+                    continue;
+                }
+                for ix in x0..=x1 {
+                    let cx = self.origin.x + (ix as f64 + 0.5) * self.voxel_size;
+                    let dx = cx - p.x;
+                    if dy2 + dx * dx <= r2 && self.is_occupied(ix as usize, iy as usize, iz_u) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
 }

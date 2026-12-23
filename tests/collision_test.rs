@@ -189,7 +189,7 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
                 | autosupporter::core::supports::SupportClass::Light
         ) {
             assert_eq!(tip.contact_shape, "micro_sphere");
-            assert!(tip.penetration_mm <= 0.10);
+            assert!(tip.penetration_mm <= 0.12);
         }
     }
 }
@@ -229,5 +229,73 @@ fn detects_and_supports_tiny_hanging_islands_above_body() {
     assert!(
         supports.tips.iter().any(|t| t.x >= 5.8 && t.z >= 33.5 && t.contact_shape == "micro_sphere"),
         "Tiny hanging island at Z=34 mm must be detected and supported with a micro_sphere tip"
+    );
+}
+
+#[test]
+fn elevated_second_leg_gets_structural_anchor_or_medium_and_full_penetration() {
+    use autosupporter::core::support_mesh::build_supported_model_mesh;
+    use autosupporter::core::supports::SupportClass;
+
+    let mut tris = Vec::new();
+    // Low leg at X[-6,-3], Y[-1.5,1.5], Z[0,16]
+    add_box(&mut tris, Vec3::new(-6.0, -1.5, 0.0), Vec3::new(-3.0, 1.5, 16.0));
+    // Elevated second leg 4 mm higher at X[3,6], Y[-1.5,1.5], Z[4,16]
+    add_box(&mut tris, Vec3::new(3.0, -1.5, 4.0), Vec3::new(6.0, 1.5, 16.0));
+    // Torso slab tying both legs together Z[16,22]
+    add_box(&mut tris, Vec3::new(-6.0, -2.0, 16.0), Vec3::new(6.0, 2.0, 22.0));
+    let mesh = Mesh { triangles: tris };
+
+    let preset = SupportPreset {
+        estimated_mass_g: 28.0,
+        f_tilt: 0.90,
+        f_eta: 1.00,
+        f_mech: 1.05,
+        f_mass: 1.00,
+        tip_diameter_mm: 0.30,
+        tip_penetration_mm: 0.12,
+        shaft_diameter_mm: 1.00,
+        bracing_diameter_mm: 0.55,
+        bracing_trigger_height_mm: 9.1,
+        body_clearance_mm: 0.65,
+        cone_draft_angle_deg: 60.0,
+        bracing_spacing_mm: 8.0,
+        raft_thickness_mm: 0.50,
+        raft_bevel_deg: 45.0,
+        critical_overhang_angle_deg: 36.0,
+        anchor_density: "medium".to_string(),
+        suction_cup_warning: false,
+    };
+
+    let supports = generate_supports(&mesh, &preset, 5.0);
+    let high_leg_structural = supports.tips.iter().any(|t| {
+        t.x >= 2.5
+            && (t.z - 9.0).abs() < 1.2
+            && matches!(t.class, SupportClass::Anchor | SupportClass::Medium)
+    });
+    assert!(
+        high_leg_structural,
+        "Elevated second leg (ΔZ=4mm) must receive Anchor or Medium, got: {:?}",
+        supports.tips
+    );
+
+    // Verify support mesh actually penetrates by full tip.penetration_mm (not halved)
+    let lifted = mesh.oriented(0.0, 0.0, 5.0);
+    let combined = build_supported_model_mesh(&lifted, &supports);
+    let sample_tip = supports
+        .tips
+        .iter()
+        .find(|t| t.x >= 2.5 && (t.z - 9.0).abs() < 1.2)
+        .expect("elevated leg tip");
+    let expected_pen_z = sample_tip.z - sample_tip.nz * sample_tip.penetration_mm;
+    let max_support_z_near_tip = combined.triangles[lifted.triangles.len()..]
+        .iter()
+        .flat_map(|t| [t.a, t.b, t.c])
+        .filter(|v| (v.x - sample_tip.x).abs() < 0.8 && (v.y - sample_tip.y).abs() < 0.8)
+        .map(|v| v.z)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_support_z_near_tip >= expected_pen_z - 0.02,
+        "Support mesh tip Z ({max_support_z_near_tip:.3}) should reach full penetration Z ({expected_pen_z:.3})"
     );
 }

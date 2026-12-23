@@ -395,35 +395,60 @@ pub fn generate_supports(
     let mut anchor_count = 0usize;
     let mut unrouted_islands = 0usize;
 
+    const HIGH_LOAD_VOXELS: usize = 160;
+    const MED_LOAD_VOXELS: usize = 110;
+    const LIGHT_LOAD_VOXELS: usize = 65;
+
     // Pass 1: Secure 100% of true islands (0 red spots) BEFORE any Bibbia overhang supports.
+    // Size each tip by actual structural cross-section mass just above it (not just Z <= min + 2 mm).
+    // Space elevated Anchors (>= 5.0 mm XY apart) so every independent limb/foot gets anchored
+    // without covering the sculpt in heavy cone_60 scars.
     for isl in &mut islands {
         let pt = Vec3::new(isl.x, isl.y, isl.z);
         let n = Vec3::new(isl.nx, isl.ny, isl.nz);
-        let is_lowest = isl.z <= bounds.min.z + 2.0;
+        let is_lowest = isl.z <= bounds.min.z + 2.5;
+        let load = collider.count_occupied_above(pt, 1.4, 0.25, 1.6);
+        let near_anchor = tips.iter().any(|t| {
+            t.class == SupportClass::Anchor
+                && (t.x - pt.x).hypot(t.y - pt.y) < 5.0
+                && (t.z - pt.z).abs() < 6.0
+        });
         let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
-            if is_lowest && anchor_count < 6 {
+            if is_lowest || (load >= HIGH_LOAD_VOXELS && !near_anchor && anchor_count < 18) {
                 (
                     SupportClass::Anchor,
-                    0.58,
-                    0.25,
+                    0.55,
+                    0.24,
                     "cone_60",
-                    "local_minimum",
+                    if is_lowest {
+                        "local_minimum"
+                    } else {
+                        "structural_anchor"
+                    },
                 )
-            } else if isl.cell_count <= 14 {
+            } else if load >= MED_LOAD_VOXELS {
                 (
-                    SupportClass::Micro,
-                    0.20,
-                    0.06,
+                    SupportClass::Medium,
+                    0.36,
+                    0.15,
                     "micro_sphere",
-                    "true_island_micro",
+                    "true_island_medium",
                 )
-            } else {
+            } else if load >= LIGHT_LOAD_VOXELS || isl.cell_count > 14 {
                 (
                     SupportClass::Light,
                     0.28,
-                    0.08,
+                    0.12,
                     "micro_sphere",
                     "true_island",
+                )
+            } else {
+                (
+                    SupportClass::Micro,
+                    0.22,
+                    0.10,
+                    "micro_sphere",
+                    "true_island_micro",
                 )
             };
 
@@ -522,7 +547,7 @@ pub fn generate_supports(
                 8,
             );
             for neck in necks {
-                let t = make_tip(neck, SupportClass::Micro, 0.20, 0.06, "micro_sphere", "true_island_micro");
+                let t = make_tip(neck, SupportClass::Micro, 0.22, 0.10, "micro_sphere", "true_island_micro");
                 if let Some(b) = route_tip_collision_free(
                     &collider,
                     &mut trunks,
@@ -556,7 +581,7 @@ pub fn generate_supports(
                 12,
             );
             for neck in necks {
-                let t = make_tip(neck, SupportClass::Micro, 0.20, 0.06, "micro_sphere", "true_island_micro");
+                let t = make_tip(neck, SupportClass::Micro, 0.22, 0.10, "micro_sphere", "true_island_micro");
                 if let Some(b) = route_tip_dogleg_3d(
                     &collider,
                     &mut trunks,
@@ -663,12 +688,15 @@ pub fn generate_supports(
                 let cand = &bands[b_idx][band_cursors[b_idx]];
                 band_cursors[b_idx] += 1;
 
+                let is_flat_hem = cand.n.z <= -0.75;
                 let too_close = tips.iter().any(|t| {
                     let dx = t.x - cand.pt.x;
                     let dy = t.y - cand.pt.y;
                     let dz = (t.z - cand.pt.z).abs();
                     let d2 = dx * dx + dy * dy;
-                    let thresh = if t.zone_tag.starts_with("true_island") {
+                    let thresh = if is_flat_hem {
+                        2.0 * 2.0
+                    } else if t.zone_tag.starts_with("true_island") {
                         min_island_clear_sq
                     } else {
                         min_dist_sq
@@ -679,47 +707,50 @@ pub fn generate_supports(
                     continue;
                 }
 
+                let load = collider.count_occupied_above(cand.pt, 1.4, 0.25, 1.6);
                 let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
                     if cand.is_slender {
                         (
                             SupportClass::Micro,
-                            0.20,
-                            0.06,
+                            0.22,
+                            0.10,
                             "micro_sphere",
                             "slender_weapon",
                         )
-                    } else if cand.area > 3.5 && cand.is_front_salient {
-                        (
-                            SupportClass::Micro,
-                            0.20,
-                            0.06,
-                            "micro_sphere",
-                            "high_saliency_island",
-                        )
                     } else if preset.estimated_mass_g >= 80.0
                         && !cand.is_front_salient
-                        && cand.area > 4.5
+                        && load >= HIGH_LOAD_VOXELS
                     {
                         (
                             SupportClass::Heavy,
-                            0.58,
-                            0.25,
+                            0.55,
+                            0.24,
                             "cone_60",
                             "heavy_structural",
                         )
-                    } else if cand.area > 2.8 && !cand.is_front_salient {
+                    } else if (is_flat_hem && load >= MED_LOAD_VOXELS)
+                        || (load >= HIGH_LOAD_VOXELS && !cand.is_front_salient)
+                    {
                         (
                             SupportClass::Medium,
-                            0.38,
-                            0.13,
+                            0.36,
+                            0.15,
                             "micro_sphere",
-                            "standard_overhang",
+                            "structural_overhang",
+                        )
+                    } else if cand.area > 3.5 && cand.is_front_salient && load < MED_LOAD_VOXELS {
+                        (
+                            SupportClass::Micro,
+                            0.22,
+                            0.10,
+                            "micro_sphere",
+                            "high_saliency_island",
                         )
                     } else {
                         (
                             SupportClass::Light,
                             0.28,
-                            0.08,
+                            0.12,
                             "micro_sphere",
                             "standard_overhang",
                         )
