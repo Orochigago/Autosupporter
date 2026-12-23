@@ -353,7 +353,7 @@ impl TriangulationEngine {
                 body_clearance_mm,
                 cone_draft_angle_deg: 60.0,
                 bracing_spacing_mm,
-                raft_thickness_mm: 1.2,
+                raft_thickness_mm: 0.5,
                 raft_bevel_deg: 45.0,
                 critical_overhang_angle_deg,
                 anchor_density: anchor_density.to_string(),

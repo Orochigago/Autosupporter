@@ -118,7 +118,7 @@ pub fn build_supported_model_mesh(
     let mut tris = oriented_lifted_mesh.triangles.clone();
 
     // 1. Connected Web / Lattice Raft (beveled pads + beveled interconnecting bars)
-    let h_raft = supports.raft.thickness_mm.max(0.8);
+    let h_raft = supports.raft.thickness_mm.max(0.3);
     let bevel_inset = h_raft * (90.0 - supports.raft.bevel_deg).to_radians().tan().max(0.2);
     for foot in &supports.raft.feet {
         let r_bot = foot.radius_mm.max(1.0);

@@ -926,7 +926,7 @@ pub fn generate_supports(
     }
 
     // Connected Web / Lattice Raft (compact circular pads + strong interconnecting web).
-    let raft_margin = 0.55;
+    let raft_margin = 1.0;
     let mut r_min_x = f64::INFINITY;
     let mut r_max_x = f64::NEG_INFINITY;
     let mut r_min_y = f64::INFINITY;
