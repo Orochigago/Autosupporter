@@ -271,8 +271,8 @@ async function syncModels3D(models) {
 
         // 1. Connected Web / Lattice Raft (beveled pads + interconnecting bars)
         for (const foot of raft.feet || []) {
-          const rBot = Math.max(1.6, foot.radius_mm);
-          const rTop = Math.max(0.8, rBot - raft.thickness_mm);
+          const rBot = Math.max(1.0, foot.radius_mm);
+          const rTop = Math.max(0.6, rBot - raft.thickness_mm * 0.45);
           const fMesh = new THREE.Mesh(
             new THREE.CylinderGeometry(rTop, rBot, raft.thickness_mm, 12),
             raftMat,

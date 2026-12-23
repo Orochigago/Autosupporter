@@ -961,8 +961,8 @@ pub fn generate_supports(
         }
     }
 
-    // Connected Web / Lattice Raft (beveled pads + MST & triangular cross-links uniting every support).
-    let raft_margin = 1.8;
+    // Connected Web / Lattice Raft (compact circular pads + strong interconnecting web).
+    let raft_margin = 0.55;
     let mut r_min_x = f64::INFINITY;
     let mut r_max_x = f64::NEG_INFINITY;
     let mut r_min_y = f64::INFINITY;
@@ -970,7 +970,7 @@ pub fn generate_supports(
     let mut feet = Vec::with_capacity(trunks.len());
 
     for tr in &trunks {
-        let foot_r = round2(tr.lower_diameter_mm * 0.5 + raft_margin);
+        let foot_r = round2((tr.lower_diameter_mm * 0.5 + raft_margin).max(1.05));
         r_min_x = r_min_x.min(tr.base_x - foot_r);
         r_max_x = r_max_x.max(tr.base_x + foot_r);
         r_min_y = r_min_y.min(tr.base_y - foot_r);
@@ -1593,25 +1593,25 @@ fn build_raft_links(feet: &[RaftFoot]) -> Vec<RaftLink> {
                     y1: feet[i].y,
                     x2: feet[j].x,
                     y2: feet[j].y,
-                    width_mm: 2.4,
+                    width_mm: 2.6,
                 });
             }
         }
     }
 
-    // 2. Triangular web cross-links within 14 mm
+    // 2. Strong triangular web cross-links within 18 mm (up to 5 links per foot)
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for i in 0..n {
         for j in (i + 1)..n {
             let d = dist(i, j);
-            if d <= 14.0 && !added.contains(&(i, j)) {
+            if d <= 18.0 && !added.contains(&(i, j)) {
                 pairs.push((d, i, j));
             }
         }
     }
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     for (_, i, j) in pairs {
-        if degree[i] < 4 && degree[j] < 4 && added.insert((i, j)) {
+        if degree[i] < 5 && degree[j] < 5 && added.insert((i, j)) {
             degree[i] += 1;
             degree[j] += 1;
             links.push(RaftLink {
@@ -1619,7 +1619,7 @@ fn build_raft_links(feet: &[RaftFoot]) -> Vec<RaftLink> {
                 y1: feet[i].y,
                 x2: feet[j].x,
                 y2: feet[j].y,
-                width_mm: 2.2,
+                width_mm: 2.4,
             });
         }
     }
@@ -1957,8 +1957,9 @@ pub fn apply_calibration_to_success_score(supports: &mut GeneratedSupports, k_ma
     supports.counts.is_printable = pct >= MIN_PRINT_SUCCESS_PCT;
 }
 
-/// Pass 4 fallback: if estimated success < 80%, aggressively attempts to rescue remaining
-/// unsupported islands (largest `cell_count` first) while remaining strictly collision-free on `VoxelCollider`.
+/// Pass 4 micro-island perfection rescue: runs unconditionally whenever ANY unsupported
+/// island remains (even if score >= 80%), trying ultra-fine collision-free micro pins
+/// (0.16 mm tip, 0.42–0.50 mm shaft) so the model comes out flawless, not just "non-failing".
 #[allow(clippy::too_many_arguments)]
 fn fallback_rescue_below_threshold(
     collider: &VoxelCollider,
@@ -1971,34 +1972,39 @@ fn fallback_rescue_below_threshold(
     preset: &SupportPreset,
     body_clearance: f64,
     model_center: Vec3,
-    anchor_count: usize,
-    audit_remaining_risks: usize,
+    _anchor_count: usize,
+    _audit_remaining_risks: usize,
 ) -> (usize, usize) {
-    const MAX_FALLBACK_PASSES: usize = 3;
+    const MAX_FALLBACK_PASSES: usize = 2;
     let mut passes = 0usize;
     let mut total_healed = 0usize;
 
     for pass in 0..MAX_FALLBACK_PASSES {
-        let current_pct = compute_print_success_pct(
-            islands,
-            anchor_count,
-            trunks.len(),
-            trunks.len().saturating_sub(1),
-            audit_remaining_risks,
-            true,
-        );
-        if current_pct >= MIN_PRINT_SUCCESS_PCT {
-            break;
-        }
-        passes = pass + 1;
-
         let mut pending: Vec<usize> = islands
             .iter()
             .enumerate()
             .filter(|(_, isl)| !isl.supported)
             .map(|(i, _)| i)
             .collect();
+        if pending.is_empty() {
+            break;
+        }
+        passes = pass + 1;
         pending.sort_by(|&a, &b| islands[b].cell_count.cmp(&islands[a].cell_count));
+
+        let ultra_fine = pass >= 1;
+        let neck_lens: &[f64] = if ultra_fine {
+            &[1.1, 0.75, 0.45]
+        } else {
+            &[1.1, 0.75, 0.50]
+        };
+        let neck_clr = if ultra_fine { 0.06 } else { 0.08 };
+        let neck_sph = if ultra_fine { 0.10 } else { 0.14 };
+        let start_off = if ultra_fine { 0.20 } else { 0.25 };
+        let tip_d = if ultra_fine { 0.16 } else { 0.20 };
+        let pen = if ultra_fine { 0.05 } else { 0.06 };
+        let shaft_d = if ultra_fine { 0.42 } else { 0.50 };
+        let branch_pad = if ultra_fine { 0.05 } else { 0.08 };
 
         let mut healed_this_pass = 0usize;
         for isl_idx in pending {
@@ -2010,13 +2016,14 @@ fn fallback_rescue_below_threshold(
                 pt,
                 model_center,
                 z_base,
-                &[1.2, 0.9, 0.65, 0.45],
-                0.08,
-                0.14,
-                0.25,
-                16,
+                neck_lens,
+                neck_clr,
+                neck_sph,
+                start_off,
+                6,
             );
-            for neck in necks {
+            let mut did_route = false;
+            for (n_i, neck) in necks.iter().copied().enumerate() {
                 let tip_idx = tips.len();
                 let t = SupportTip {
                     x: round2(pt.x),
@@ -2029,10 +2036,14 @@ fn fallback_rescue_below_threshold(
                     neck_y: round2(neck.y),
                     neck_z: round2(neck.z),
                     class: SupportClass::Micro,
-                    tip_diameter_mm: 0.20,
-                    penetration_mm: 0.06,
+                    tip_diameter_mm: tip_d,
+                    penetration_mm: pen,
                     contact_shape: "micro_sphere".to_string(),
-                    zone_tag: "fallback_rescue".to_string(),
+                    zone_tag: if ultra_fine {
+                        "micro_perfection_pin".to_string()
+                    } else {
+                        "fallback_rescue".to_string()
+                    },
                 };
                 let routed = route_tip_collision_free(
                     collider,
@@ -2042,12 +2053,18 @@ fn fallback_rescue_below_threshold(
                     z_base,
                     preset,
                     body_clearance,
-                    0.08,
+                    branch_pad,
                     model_center,
-                    Some(0.50),
+                    Some(shaft_d),
                     true,
                 )
-                .or_else(|| route_tip_dogleg_3d(collider, trunks, &t, tip_idx, z_base, preset, model_center));
+                .or_else(|| {
+                    if n_i == 0 {
+                        route_tip_dogleg_3d(collider, trunks, &t, tip_idx, z_base, preset, model_center)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(br) = routed {
                     islands[isl_idx].supported = true;
                     *unrouted_islands = unrouted_islands.saturating_sub(1);
@@ -2055,9 +2072,11 @@ fn fallback_rescue_below_threshold(
                     branches.push(br);
                     healed_this_pass += 1;
                     total_healed += 1;
+                    did_route = true;
                     break;
                 }
             }
+            let _ = did_route;
         }
         if healed_this_pass == 0 {
             break;

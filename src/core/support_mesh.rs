@@ -121,8 +121,8 @@ pub fn build_supported_model_mesh(
     let h_raft = supports.raft.thickness_mm.max(0.8);
     let bevel_inset = h_raft * (90.0 - supports.raft.bevel_deg).to_radians().tan().max(0.2);
     for foot in &supports.raft.feet {
-        let r_bot = foot.radius_mm.max(1.8);
-        let r_top = (r_bot - bevel_inset).max(0.8);
+        let r_bot = foot.radius_mm.max(1.0);
+        let r_top = (r_bot - bevel_inset * 0.45).max(0.6);
         push_tapered_segment(
             &mut tris,
             Vec3::new(foot.x, foot.y, 0.0),
