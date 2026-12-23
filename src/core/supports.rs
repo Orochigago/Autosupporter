@@ -191,8 +191,8 @@ struct TrueIsland {
 }
 
 /// Zero-decimation slice-by-slice MSLA island detector:
-/// scans all triangles into a 0.18×0.18×0.15 mm voxel grid and finds every 2D connected
-/// component in slice `iz` that has zero occupied 8-neighbors in slice `iz - 1`.
+/// scans all triangles into a 0.18×0.18×0.15 mm voxel grid (balanced Z/XY ratio to avoid wall gaps)
+/// and finds every 2D connected component in slice `iz` that has zero occupied 8-neighbors in slice `iz - 1`.
 fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsland> {
     const XY_STEP: f64 = 0.18;
     const Z_STEP: f64 = 0.15;
@@ -332,7 +332,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
         }
     }
 
-    // Merge micro-noise within 0.65 mm 3D distance, keeping lower Z first.
+    // Merge micro-noise within 0.40 mm 3D distance, keeping lower Z first (preserves sibling hair/hook forks).
     raw_islands.sort_by(|a, b| {
         a.min_pt
             .z
@@ -341,7 +341,7 @@ fn detect_true_islands(oriented_at_floor: &Mesh, z_lift_mm: f64) -> Vec<TrueIsla
     });
     let mut merged: Vec<TrueIsland> = Vec::new();
     for isl in raw_islands {
-        let duplicate = merged.iter().any(|m| m.min_pt.minus(isl.min_pt).length() < 0.65);
+        let duplicate = merged.iter().any(|m| m.min_pt.minus(isl.min_pt).length() < 0.40);
         if !duplicate {
             merged.push(isl);
         }
