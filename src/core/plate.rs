@@ -506,10 +506,77 @@ impl PlateStore {
         }
         if self.state.settings.auto_supports {
             for (idx, floor_mesh) in loaded_meshes {
-                let mut sup = generate_supports(&floor_mesh, &support_preset, z_lift);
-                apply_calibration_to_success_score(&mut sup, self.state.settings.k_macchina);
-                self.state.models[idx].islands = sup.islands.clone();
-                self.state.models[idx].supports = Some(sup);
+                let mut best_rx = self.state.models[idx].rx_deg;
+                let mut best_ry = self.state.models[idx].ry_deg;
+                let mut best_floor = floor_mesh;
+                let mut best_sup = generate_supports(&best_floor, &support_preset, z_lift);
+                apply_calibration_to_success_score(&mut best_sup, self.state.settings.k_macchina);
+
+                // If < 80% at initial orientation, automatically try alternative upper-hemisphere
+                // orientations and support strategies until >= 80% is achieved.
+                if best_sup.counts.success_probability_pct < 80.0 {
+                    const ALT_ORIENTATIONS: &[(f64, f64)] = &[
+                        (-25.0, 0.0),
+                        (-35.0, 0.0),
+                        (0.0, -25.0),
+                        (0.0, -35.0),
+                        (-25.0, -20.0),
+                        (-25.0, 20.0),
+                        (25.0, 0.0),
+                        (0.0, 25.0),
+                        (-15.0, -30.0),
+                        (-15.0, 30.0),
+                        (30.0, -20.0),
+                        (30.0, 20.0),
+                        (-40.0, 0.0),
+                        (0.0, -40.0),
+                        (0.0, 0.0),
+                    ];
+                    let raw_path = self.raw_stl_path(&self.state.models[idx].stl_filename);
+                    if let Ok(raw_bytes) = fs::read(&raw_path) {
+                        if let Ok(raw_mesh) = Mesh::from_stl_bytes(&raw_bytes) {
+                            let scale = self.state.models[idx].scale;
+                            let mirror_x = self.state.models[idx].mirror_x;
+                            let rz = self.state.models[idx].rz_deg;
+                            let orig_rx = best_rx;
+                            let orig_ry = best_ry;
+                            let mut changed = false;
+
+                            for &(alt_rx, alt_ry) in ALT_ORIENTATIONS {
+                                if (alt_rx - orig_rx).abs() < 3.0 && (alt_ry - orig_ry).abs() < 3.0 {
+                                    continue;
+                                }
+                                let alt_floor = raw_mesh.transformed(scale, mirror_x, alt_rx, alt_ry, rz, 0.0);
+                                let mut alt_sup = generate_supports(&alt_floor, &support_preset, z_lift);
+                                apply_calibration_to_success_score(&mut alt_sup, self.state.settings.k_macchina);
+                                if alt_sup.counts.success_probability_pct > best_sup.counts.success_probability_pct {
+                                    best_rx = alt_rx;
+                                    best_ry = alt_ry;
+                                    best_floor = alt_floor;
+                                    best_sup = alt_sup;
+                                    changed = true;
+                                }
+                                if best_sup.counts.success_probability_pct >= 80.0 {
+                                    break;
+                                }
+                            }
+
+                            if changed {
+                                let lifted = best_floor.oriented(0.0, 0.0, z_lift);
+                                fs::write(
+                                    uploads_dir.join(&self.state.models[idx].stl_filename),
+                                    lifted.to_binary_stl(),
+                                )?;
+                                self.state.models[idx].rx_deg = best_rx;
+                                self.state.models[idx].ry_deg = best_ry;
+                                self.state.models[idx].analysis = best_floor.analyze(crit_angle);
+                            }
+                        }
+                    }
+                }
+
+                self.state.models[idx].islands = best_sup.islands.clone();
+                self.state.models[idx].supports = Some(best_sup);
             }
         } else {
             for (idx, floor_mesh) in loaded_meshes {
