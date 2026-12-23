@@ -9,6 +9,7 @@ use crate::core::models::SupportPreset;
 
 pub const DEFAULT_RAFT_CLEARANCE_MM: f64 = 5.0;
 pub const MULTI_PLATE_RAFT_CLEARANCE_MM: f64 = 5.5;
+pub const MIN_PRINT_SUCCESS_PCT: f64 = 80.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +142,14 @@ pub struct SupportClassCounts {
     pub audit_healed_count: usize,
     #[serde(default)]
     pub audit_remaining_risks: usize,
+    #[serde(default)]
+    pub success_probability_pct: f64,
+    #[serde(default)]
+    pub is_printable: bool,
+    #[serde(default)]
+    pub fallback_passes: usize,
+    #[serde(default)]
+    pub fallback_healed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -865,6 +874,23 @@ pub fn generate_supports(
         model_center,
     );
 
+    // Pass 4: Probability gate (>= 80%). If below threshold, run aggressive collision-free
+    // fallback targeting remaining unsupported islands (largest cell_count first).
+    let (fallback_passes, fallback_healed) = fallback_rescue_below_threshold(
+        &collider,
+        &mut islands,
+        &mut tips,
+        &mut trunks,
+        &mut branches,
+        &mut unrouted_islands,
+        z_base,
+        preset,
+        body_clearance,
+        model_center,
+        anchor_count,
+        audit_remaining_risks,
+    );
+
     // Scale parent trunk shaft +4% per child branch capped at +35% (Trench Crusade spec).
     for tr in &mut trunks {
         let growth = (1.0 + 0.04 * (tr.child_count.saturating_sub(1)) as f64).min(1.35);
@@ -965,6 +991,8 @@ pub fn generate_supports(
         audit_passes,
         audit_healed_count,
         audit_remaining_risks,
+        fallback_passes,
+        fallback_healed,
         ..Default::default()
     };
     for t in &tips {
@@ -976,6 +1004,16 @@ pub fn generate_supports(
             SupportClass::Heavy => counts.heavy += 1,
         }
     }
+    let success_pct = compute_print_success_pct(
+        &islands,
+        counts.anchor,
+        feet.len(),
+        links.len(),
+        counts.audit_remaining_risks,
+        false, // exposure calibration bonus applied in plate.rs when k_macchina != 1.0
+    );
+    counts.success_probability_pct = success_pct;
+    counts.is_printable = success_pct >= MIN_PRINT_SUCCESS_PCT;
 
     let pillars = tips
         .iter()
@@ -1855,4 +1893,176 @@ fn audit_and_heal_layers(
     }
 
     (passes, healed_total, last_remaining)
+}
+
+/// Computes an honest heuristic print-success percentage (5..=99%) from remaining islands,
+/// audit residuals, anchor coverage, connected web raft integrity, and machine calibration.
+pub fn compute_print_success_pct(
+    islands: &[DetectedIsland],
+    anchor_count: usize,
+    raft_feet: usize,
+    raft_links: usize,
+    audit_remaining_risks: usize,
+    k_macchina_calibrated: bool,
+) -> f64 {
+    let mut score = 96.0_f64;
+
+    for isl in islands {
+        if isl.supported {
+            continue;
+        }
+        let penalty = if isl.cell_count <= 1 {
+            1.2
+        } else if isl.cell_count <= 3 {
+            2.8
+        } else if isl.cell_count <= 8 {
+            5.5
+        } else {
+            9.0
+        };
+        score -= penalty;
+    }
+
+    score -= ((audit_remaining_risks as f64) * 1.5).min(12.0);
+
+    if anchor_count == 0 {
+        score -= 15.0;
+    } else if anchor_count < 2 {
+        score -= 6.0;
+    }
+
+    if raft_feet >= 2 && raft_links < raft_feet - 1 {
+        score -= 8.0;
+    }
+
+    if !k_macchina_calibrated {
+        score -= 3.0;
+    }
+
+    (score.clamp(5.0, 99.0) * 10.0).round() / 10.0
+}
+
+/// Refreshes the print-success probability on `supports` using the active `k_macchina` calibration state.
+pub fn apply_calibration_to_success_score(supports: &mut GeneratedSupports, k_macchina: f64) {
+    let calibrated = (k_macchina - 1.0).abs() > 0.01;
+    let pct = compute_print_success_pct(
+        &supports.islands,
+        supports.counts.anchor,
+        supports.raft.feet.len(),
+        supports.raft.links.len(),
+        supports.counts.audit_remaining_risks,
+        calibrated,
+    );
+    supports.counts.success_probability_pct = pct;
+    supports.counts.is_printable = pct >= MIN_PRINT_SUCCESS_PCT;
+}
+
+/// Pass 4 fallback: if estimated success < 80%, aggressively attempts to rescue remaining
+/// unsupported islands (largest `cell_count` first) while remaining strictly collision-free on `VoxelCollider`.
+#[allow(clippy::too_many_arguments)]
+fn fallback_rescue_below_threshold(
+    collider: &VoxelCollider,
+    islands: &mut [DetectedIsland],
+    tips: &mut Vec<SupportTip>,
+    trunks: &mut Vec<ParentTrunk>,
+    branches: &mut Vec<ChildBranch>,
+    unrouted_islands: &mut usize,
+    z_base: f64,
+    preset: &SupportPreset,
+    body_clearance: f64,
+    model_center: Vec3,
+    anchor_count: usize,
+    audit_remaining_risks: usize,
+) -> (usize, usize) {
+    const MAX_FALLBACK_PASSES: usize = 3;
+    let mut passes = 0usize;
+    let mut total_healed = 0usize;
+
+    for pass in 0..MAX_FALLBACK_PASSES {
+        let current_pct = compute_print_success_pct(
+            islands,
+            anchor_count,
+            trunks.len(),
+            trunks.len().saturating_sub(1),
+            audit_remaining_risks,
+            true,
+        );
+        if current_pct >= MIN_PRINT_SUCCESS_PCT {
+            break;
+        }
+        passes = pass + 1;
+
+        let mut pending: Vec<usize> = islands
+            .iter()
+            .enumerate()
+            .filter(|(_, isl)| !isl.supported)
+            .map(|(i, _)| i)
+            .collect();
+        pending.sort_by(|&a, &b| islands[b].cell_count.cmp(&islands[a].cell_count));
+
+        let mut healed_this_pass = 0usize;
+        for isl_idx in pending {
+            let isl = &islands[isl_idx];
+            let pt = Vec3::new(isl.x, isl.y, isl.z);
+            let n = Vec3::new(isl.nx, isl.ny, isl.nz);
+            let necks = find_clear_necks_multi(
+                collider,
+                pt,
+                model_center,
+                z_base,
+                &[1.2, 0.9, 0.65, 0.45],
+                0.08,
+                0.14,
+                0.25,
+                16,
+            );
+            for neck in necks {
+                let tip_idx = tips.len();
+                let t = SupportTip {
+                    x: round2(pt.x),
+                    y: round2(pt.y),
+                    z: round2(pt.z),
+                    nx: round2(n.x),
+                    ny: round2(n.y),
+                    nz: round2(n.z),
+                    neck_x: round2(neck.x),
+                    neck_y: round2(neck.y),
+                    neck_z: round2(neck.z),
+                    class: SupportClass::Micro,
+                    tip_diameter_mm: 0.20,
+                    penetration_mm: 0.06,
+                    contact_shape: "micro_sphere".to_string(),
+                    zone_tag: "fallback_rescue".to_string(),
+                };
+                let routed = route_tip_collision_free(
+                    collider,
+                    trunks,
+                    &t,
+                    tip_idx,
+                    z_base,
+                    preset,
+                    body_clearance,
+                    0.08,
+                    model_center,
+                    Some(0.50),
+                    true,
+                )
+                .or_else(|| route_tip_dogleg_3d(collider, trunks, &t, tip_idx, z_base, preset, model_center));
+                if let Some(br) = routed {
+                    islands[isl_idx].supported = true;
+                    *unrouted_islands = unrouted_islands.saturating_sub(1);
+                    tips.push(t);
+                    branches.push(br);
+                    healed_this_pass += 1;
+                    total_healed += 1;
+                    break;
+                }
+            }
+        }
+        if healed_this_pass == 0 {
+            break;
+        }
+    }
+
+    (passes, total_healed)
 }

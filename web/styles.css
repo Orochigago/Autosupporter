@@ -238,11 +238,17 @@ summary:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
 .island-badge-err,
 .island-badge-ok {
   display: inline-block;
   width: fit-content;
-  margin-top: 3px;
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 10px;

@@ -553,13 +553,24 @@ function renderPlate(resp, reloadMeshes = true) {
     sub.textContent = `${m.analysis.volume_cm3.toFixed(1)} cm³ · rot ${m.rx_deg}°/${m.ry_deg}° · ${pillars}`;
     const islands = m.islands || m.supports?.islands || [];
     const unsupportedIslands = islands.filter((i) => !i.supported).length;
+    const badgeRow = document.createElement("div");
+    badgeRow.className = "badge-row";
     const islBadge = document.createElement("span");
     islBadge.className = unsupportedIslands > 0 ? "island-badge-err" : "island-badge-ok";
     islBadge.textContent =
       unsupportedIslands > 0
         ? `⚠ ${unsupportedIslands} isole rosse`
         : `✓ 0 isole rosse`;
-    info.append(name, sub, islBadge);
+    badgeRow.appendChild(islBadge);
+    if (c && typeof c.success_probability_pct === "number") {
+      const probBadge = document.createElement("span");
+      const ok = Boolean(c.is_printable);
+      probBadge.className = ok ? "island-badge-ok" : "island-badge-err";
+      const fb = c.fallback_healed ? ` (+${c.fallback_healed} fb)` : "";
+      probBadge.textContent = `${c.success_probability_pct.toFixed(0)}%${ok ? " OK" : " <80%"}${fb}`;
+      badgeRow.appendChild(probBadge);
+    }
+    info.append(name, sub, badgeRow);
 
     const del = document.createElement("button");
     del.type = "button";

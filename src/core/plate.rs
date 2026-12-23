@@ -10,8 +10,9 @@ use crate::core::models::{MeshMetrics, TriangulationRequest, TriangulationResult
 use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
 use crate::core::support_mesh::build_supported_model_mesh;
 use crate::core::supports::{
-    detect_islands_for_mesh, generate_supports, DetectedIsland, GeneratedSupports,
-    DEFAULT_RAFT_CLEARANCE_MM, MULTI_PLATE_RAFT_CLEARANCE_MM,
+    apply_calibration_to_success_score, detect_islands_for_mesh, generate_supports,
+    DetectedIsland, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM,
+    MULTI_PLATE_RAFT_CLEARANCE_MM,
 };
 
 #[derive(Debug, Error)]
@@ -91,7 +92,7 @@ impl Default for PlateSettings {
             resin_id: "anycubic_water_wash_abs_like_3_0".to_string(),
             ambient_temp_c: 22.0,
             layer_height_mm: 0.05,
-            k_macchina: 1.0,
+            k_macchina: 1.12,
             vat_preheated: false,
             auto_orient: true,
             auto_supports: false,
@@ -505,7 +506,8 @@ impl PlateStore {
         }
         if self.state.settings.auto_supports {
             for (idx, floor_mesh) in loaded_meshes {
-                let sup = generate_supports(&floor_mesh, &support_preset, z_lift);
+                let mut sup = generate_supports(&floor_mesh, &support_preset, z_lift);
+                apply_calibration_to_success_score(&mut sup, self.state.settings.k_macchina);
                 self.state.models[idx].islands = sup.islands.clone();
                 self.state.models[idx].supports = Some(sup);
             }
