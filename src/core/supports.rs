@@ -88,6 +88,15 @@ pub struct RaftFoot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaftLink {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub width_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftGeometry {
     pub min_x: f64,
     pub max_x: f64,
@@ -97,6 +106,8 @@ pub struct RaftGeometry {
     pub bevel_deg: f64,
     pub margin_mm: f64,
     pub feet: Vec<RaftFoot>,
+    #[serde(default)]
+    pub links: Vec<RaftLink>,
 }
 
 /// Legacy compact pillar view kept for quick summaries alongside full parent-child tree data.
@@ -124,6 +135,12 @@ pub struct SupportClassCounts {
     pub detected_islands: usize,
     #[serde(default)]
     pub unrouted_islands: usize,
+    #[serde(default)]
+    pub audit_passes: usize,
+    #[serde(default)]
+    pub audit_healed_count: usize,
+    #[serde(default)]
+    pub audit_remaining_risks: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -833,6 +850,21 @@ pub fn generate_supports(
         }
     }
 
+    // Pass 3: Iterative layer-by-layer print simulation auto-audit & heal loop.
+    let (audit_passes, audit_healed_count, audit_remaining_risks) = audit_and_heal_layers(
+        oriented_at_floor,
+        z_lift_mm,
+        &collider,
+        &mut islands,
+        &mut tips,
+        &mut trunks,
+        &mut branches,
+        z_base,
+        preset,
+        body_clearance,
+        model_center,
+    );
+
     // Scale parent trunk shaft +4% per child branch capped at +35% (Trench Crusade spec).
     for tr in &mut trunks {
         let growth = (1.0 + 0.04 * (tr.child_count.saturating_sub(1)) as f64).min(1.35);
@@ -841,7 +873,7 @@ pub fn generate_supports(
         tr.lower_diameter_mm = round2((base_upper * growth * 1.15).clamp(0.95, 2.20));
     }
 
-    // Selective thin single-diagonal cross-bracing (collision-checked against model mesh).
+    // Selective thin single-diagonal cross-bracing (strictly bounded inside both trunks!).
     let mut bracing: Vec<BracingStrut> = Vec::new();
     let trigger_h = preset.bracing_trigger_height_mm;
     for i in 0..trunks.len() {
@@ -866,8 +898,11 @@ pub fn generate_supports(
             let min_shaft = trunks[i].upper_diameter_mm.min(trunks[j].upper_diameter_mm);
             let strut_d = round2((0.55 * min_shaft).clamp(0.45, 1.10));
             let strut_clearance = strut_d * 0.5 + body_clearance;
-            let z_low = z_base + 1.5;
-            let z_high = (trunks[i].top_z.min(trunks[j].top_z) - 1.5).max(z_low + 2.0);
+            let z_low = trunks[i].z_base.max(trunks[j].z_base) + 1.0;
+            let z_high = trunks[i].top_z.min(trunks[j].top_z) - 0.8;
+            if z_high < z_low + 2.0 {
+                continue;
+            }
             let p1 = Vec3::new(trunks[i].base_x, trunks[i].base_y, round2(z_low));
             let p2 = Vec3::new(trunks[j].base_x, trunks[j].base_y, round2(z_high));
 
@@ -900,7 +935,7 @@ pub fn generate_supports(
         }
     }
 
-    // Contoured Skate / Beveled Raft (1.2 mm thick, 45° bevel, 1.8 mm margin).
+    // Connected Web / Lattice Raft (beveled pads + MST & triangular cross-links uniting every support).
     let raft_margin = 1.8;
     let mut r_min_x = f64::INFINITY;
     let mut r_max_x = f64::NEG_INFINITY;
@@ -920,12 +955,16 @@ pub fn generate_supports(
             radius_mm: foot_r,
         });
     }
+    let links = build_raft_links(&feet);
 
     let mut counts = SupportClassCounts {
         bracing_struts: bracing.len(),
         parent_trunks: trunks.len(),
         detected_islands,
         unrouted_islands,
+        audit_passes,
+        audit_healed_count,
+        audit_remaining_risks,
         ..Default::default()
     };
     for t in &tips {
@@ -963,6 +1002,7 @@ pub fn generate_supports(
             bevel_deg: preset.raft_bevel_deg,
             margin_mm: raft_margin,
             feet,
+            links,
         },
         tips,
         trunks,
@@ -1465,4 +1505,354 @@ fn push_trunk(
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// Builds a connected lattice/web raft uniting every `RaftFoot`:
+/// 1. Prim's Minimum Spanning Tree guarantees 100% of supports belong to one connected web.
+/// 2. Adds nearest cross-links within `14.0 mm` (up to 3 links per foot) for a Trench Crusade-style net.
+fn build_raft_links(feet: &[RaftFoot]) -> Vec<RaftLink> {
+    let n = feet.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut links = Vec::new();
+    let mut added: HashSet<(usize, usize)> = HashSet::new();
+    let mut in_tree = vec![false; n];
+    let mut degree = vec![0usize; n];
+    in_tree[0] = true;
+
+    let dist = |i: usize, j: usize| {
+        let dx = feet[j].x - feet[i].x;
+        let dy = feet[j].y - feet[i].y;
+        (dx * dx + dy * dy).sqrt()
+    };
+
+    // 1. MST via Prim's algorithm
+    for _ in 1..n {
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (i, &in_i) in in_tree.iter().enumerate() {
+            if !in_i {
+                continue;
+            }
+            for (j, &in_j) in in_tree.iter().enumerate() {
+                if in_j {
+                    continue;
+                }
+                let d = dist(i, j);
+                if best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((i, j, d));
+                }
+            }
+        }
+        if let Some((i, j, _)) = best {
+            in_tree[j] = true;
+            let key = (i.min(j), i.max(j));
+            if added.insert(key) {
+                degree[i] += 1;
+                degree[j] += 1;
+                links.push(RaftLink {
+                    x1: feet[i].x,
+                    y1: feet[i].y,
+                    x2: feet[j].x,
+                    y2: feet[j].y,
+                    width_mm: 2.4,
+                });
+            }
+        }
+    }
+
+    // 2. Triangular web cross-links within 14 mm
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = dist(i, j);
+            if d <= 14.0 && !added.contains(&(i, j)) {
+                pairs.push((d, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, i, j) in pairs {
+        if degree[i] < 4 && degree[j] < 4 && added.insert((i, j)) {
+            degree[i] += 1;
+            degree[j] += 1;
+            links.push(RaftLink {
+                x1: feet[i].x,
+                y1: feet[i].y,
+                x2: feet[j].x,
+                y2: feet[j].y,
+                width_mm: 2.2,
+            });
+        }
+    }
+    links
+}
+
+/// Iterative layer-by-layer MSLA print simulation auto-audit & heal loop:
+/// sweeps slice-by-slice ascending, checks whether every 2D connected component is supported by
+/// the layer below or a placed `SupportTip`, heals collapse-risk spots with collision-free supports,
+/// and repeats until 0 routable risks remain (max 6 passes).
+#[allow(clippy::too_many_arguments)]
+fn audit_and_heal_layers(
+    oriented_at_floor: &Mesh,
+    z_lift_mm: f64,
+    collider: &VoxelCollider,
+    islands: &mut [DetectedIsland],
+    tips: &mut Vec<SupportTip>,
+    trunks: &mut Vec<ParentTrunk>,
+    branches: &mut Vec<ChildBranch>,
+    z_base: f64,
+    preset: &SupportPreset,
+    body_clearance: f64,
+    model_center: Vec3,
+) -> (usize, usize, usize) {
+    const XY_STEP: f64 = 0.25;
+    const Z_STEP: f64 = 0.20;
+    const MAX_PASSES: usize = 6;
+
+    // Build slice occupancy map once from 100% of mesh triangles
+    let mut slices: HashMap<i32, HashMap<(i32, i32), VoxelCell>> = HashMap::new();
+    let mut insert_pt = |pt: Vec3, n: Vec3| {
+        let ix = ((pt.x + 1e-6) / XY_STEP).floor() as i32;
+        let iy = ((pt.y + 1e-6) / XY_STEP).floor() as i32;
+        let iz = ((pt.z + 1e-6) / Z_STEP).floor() as i32;
+        slices
+            .entry(iz)
+            .or_default()
+            .entry((ix, iy))
+            .and_modify(|cell| {
+                if pt.z < cell.min_pt.z {
+                    cell.min_pt = pt;
+                }
+                cell.normal_sum.x += n.x;
+                cell.normal_sum.y += n.y;
+                cell.normal_sum.z += n.z;
+            })
+            .or_insert(VoxelCell {
+                min_pt: pt,
+                normal_sum: n,
+            });
+    };
+
+    for t in &oriented_at_floor.triangles {
+        let n = t.normal();
+        let a = Vec3::new(t.a.x, t.a.y, t.a.z + z_lift_mm);
+        let b = Vec3::new(t.b.x, t.b.y, t.b.z + z_lift_mm);
+        let c = Vec3::new(t.c.x, t.c.y, t.c.z + z_lift_mm);
+        let max_edge = a
+            .minus(b)
+            .length()
+            .max(b.minus(c).length())
+            .max(c.minus(a).length());
+        if max_edge <= XY_STEP {
+            insert_pt(a, n);
+            insert_pt(b, n);
+            insert_pt(c, n);
+        } else {
+            let steps = (max_edge / (Z_STEP * 0.75)).ceil().clamp(2.0, 200.0) as usize;
+            let inv = 1.0 / (steps as f64);
+            for i in 0..=steps {
+                for j in 0..=(steps - i) {
+                    let u = (i as f64) * inv;
+                    let v = (j as f64) * inv;
+                    let w = 1.0 - u - v;
+                    insert_pt(
+                        Vec3::new(
+                            a.x * w + b.x * u + c.x * v,
+                            a.y * w + b.y * u + c.y * v,
+                            a.z * w + b.z * u + c.z * v,
+                        ),
+                        n,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut z_keys: Vec<i32> = slices.keys().copied().collect();
+    z_keys.sort_unstable();
+
+    let mut attempted: Vec<Vec3> = Vec::new();
+    let mut healed_total = 0usize;
+    let mut passes = 0usize;
+    let mut last_remaining = 0usize;
+
+    for pass in 0..MAX_PASSES {
+        passes = pass + 1;
+        let mut risks: Vec<(Vec3, Vec3)> = Vec::new();
+
+        for &iz in &z_keys {
+            let curr = &slices[&iz];
+            let prev = slices.get(&(iz - 1));
+            let mut visited: HashSet<(i32, i32)> = HashSet::with_capacity(curr.len());
+            let mut queue: VecDeque<(i32, i32)> = VecDeque::new();
+
+            for &start in curr.keys() {
+                if !visited.insert(start) {
+                    continue;
+                }
+                queue.push_back(start);
+                let mut supported = false;
+                let mut best_pt = curr[&start].min_pt;
+                let mut n_sum = Vec3::new(0.0, 0.0, 0.0);
+                let mut comp_cells: Vec<(i32, i32)> = Vec::new();
+
+                while let Some((cx, cy)) = queue.pop_front() {
+                    comp_cells.push((cx, cy));
+                    let cell = &curr[&(cx, cy)];
+                    if cell.min_pt.z < best_pt.z {
+                        best_pt = cell.min_pt;
+                    }
+                    n_sum.x += cell.normal_sum.x;
+                    n_sum.y += cell.normal_sum.y;
+                    n_sum.z += cell.normal_sum.z;
+
+                    if !supported {
+                        if let Some(p_map) = prev {
+                            'nbr: for dx in -1..=1 {
+                                for dy in -1..=1 {
+                                    if p_map.contains_key(&(cx + dx, cy + dy)) {
+                                        supported = true;
+                                        break 'nbr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nb = (cx + dx, cy + dy);
+                            if curr.contains_key(&nb) && visited.insert(nb) {
+                                queue.push_back(nb);
+                            }
+                        }
+                    }
+                }
+
+                if !supported {
+                    let covered_by_tip = tips.iter().any(|t| {
+                        if (t.z - best_pt.z).abs() > 0.65 {
+                            return false;
+                        }
+                        let tx = ((t.x + 1e-6) / XY_STEP).floor() as i32;
+                        let ty = ((t.y + 1e-6) / XY_STEP).floor() as i32;
+                        comp_cells.iter().any(|&(cx, cy)| (cx - tx).abs() <= 4 && (cy - ty).abs() <= 4)
+                    });
+                    if !covered_by_tip {
+                        let n_len = n_sum.length();
+                        let normal = if n_len > 0.05 {
+                            let u = Vec3::new(n_sum.x / n_len, n_sum.y / n_len, n_sum.z / n_len);
+                            if u.z > 0.1 {
+                                Vec3::new(u.x, u.y, -0.5).normalize()
+                            } else {
+                                u
+                            }
+                        } else {
+                            Vec3::new(0.0, 0.0, -1.0)
+                        };
+                        risks.push((best_pt, normal));
+                    }
+                }
+            }
+        }
+
+        last_remaining = risks.len();
+        if risks.is_empty() {
+            break;
+        }
+
+        let mut healed_this_pass = 0usize;
+        for (pt, normal) in risks {
+            if attempted.iter().any(|a| a.minus(pt).length() < 0.55) {
+                continue;
+            }
+            attempted.push(pt);
+            let tip_idx = tips.len();
+            let necks = find_clear_necks_multi(
+                collider,
+                pt,
+                model_center,
+                z_base,
+                &[1.1, 0.85, 0.65],
+                0.14,
+                0.20,
+                0.35,
+                8,
+            );
+            let mut placed = false;
+            for neck in necks {
+                let t = SupportTip {
+                    x: round2(pt.x),
+                    y: round2(pt.y),
+                    z: round2(pt.z),
+                    nx: round2(normal.x),
+                    ny: round2(normal.y),
+                    nz: round2(normal.z),
+                    neck_x: round2(neck.x),
+                    neck_y: round2(neck.y),
+                    neck_z: round2(neck.z),
+                    class: SupportClass::Micro,
+                    tip_diameter_mm: 0.20,
+                    penetration_mm: 0.06,
+                    contact_shape: "micro_sphere".to_string(),
+                    zone_tag: "layer_audit_fix".to_string(),
+                };
+                let routed = route_tip_collision_free(
+                    collider,
+                    trunks,
+                    &t,
+                    tip_idx,
+                    z_base,
+                    preset,
+                    body_clearance,
+                    body_clearance,
+                    model_center,
+                    Some(0.65),
+                    false,
+                )
+                .or_else(|| {
+                    route_tip_collision_free(
+                        collider,
+                        trunks,
+                        &t,
+                        tip_idx,
+                        z_base,
+                        preset,
+                        body_clearance,
+                        0.18,
+                        model_center,
+                        Some(0.65),
+                        true,
+                    )
+                })
+                .or_else(|| route_tip_dogleg_3d(collider, trunks, &t, tip_idx, z_base, preset, model_center));
+                if let Some(br) = routed {
+                    for isl in islands.iter_mut() {
+                        if !isl.supported
+                            && Vec3::new(isl.x, isl.y, isl.z).minus(pt).length() <= 0.85
+                        {
+                            isl.supported = true;
+                        }
+                    }
+                    tips.push(t);
+                    branches.push(br);
+                    healed_this_pass += 1;
+                    healed_total += 1;
+                    placed = true;
+                    break;
+                }
+            }
+            let _ = placed;
+        }
+
+        if healed_this_pass == 0 {
+            break;
+        }
+    }
+
+    (passes, healed_total, last_remaining)
 }

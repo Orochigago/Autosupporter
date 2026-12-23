@@ -151,6 +151,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/plate/models/{id}/duplicate", post(duplicate_plate_model))
         .route("/api/plate/models/{id}/stl", get(get_plate_model_stl))
         .route("/api/plate/arrange", post(arrange_plate))
+        .route("/api/plate/auto-support", post(auto_support_plate))
         .route("/api/plate/export", post(export_plate))
         .route("/api/plate/open-satellite", post(open_satellite))
         .fallback_service(ServeDir::new(web_dir))
@@ -366,6 +367,37 @@ async fn arrange_plate(State(state): State<AppState>) -> Result<Json<PlateRespon
     store.arrange_plate(&state.engine).map_err(map_plate_err)?;
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn auto_support_plate(
+    State(state): State<AppState>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let mut store = plate_arc.lock().map_err(|_| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "INTERNAL_ERROR",
+            message: "plate state lock poisoned".to_string(),
+            details: None,
+        })?;
+        store.state.settings.auto_supports = true;
+        store.recompute_all(&engine_arc).map_err(map_plate_err)?;
+        store.save().map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("auto-support task failed: {e}"),
+        details: None,
+    })??;
+
+    Ok(Json(PlateResponse {
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }

@@ -150,8 +150,18 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         }
     }
 
-    // Every bracing strut must clear the mesh
+    // Every bracing strut must clear the mesh AND terminate strictly on real parent trunks
     for st in &supports.bracing {
+        let on_trunk = |x: f64, y: f64, z: f64| {
+            supports.trunks.iter().any(|tr| {
+                (tr.base_x - x).abs() < 0.05
+                    && (tr.base_y - y).abs() < 0.05
+                    && z >= tr.z_base - 0.05
+                    && z <= tr.top_z + 0.05
+            })
+        };
+        assert!(on_trunk(st.x1, st.y1, st.z1), "Bracing start floating in mid-air!");
+        assert!(on_trunk(st.x2, st.y2, st.z2), "Bracing end floating in mid-air!");
         assert!(
             collider.segment_clears_mesh(
                 Vec3::new(st.x1, st.y1, st.z1),
@@ -161,6 +171,15 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
             "Bracing strut pierced mesh!"
         );
     }
+
+    // Connected web raft must link every foot when >= 2 feet exist
+    if supports.raft.feet.len() >= 2 {
+        assert!(
+            supports.raft.links.len() >= supports.raft.feet.len() - 1,
+            "Lattice raft must connect every support foot"
+        );
+    }
+    assert!(supports.counts.audit_passes >= 1, "Layer audit must execute at least 1 pass");
 
     // Micro/Light tips must use micro_sphere with shallow penetration
     for tip in &supports.tips {

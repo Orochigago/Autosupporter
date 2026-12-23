@@ -117,7 +117,7 @@ pub fn build_supported_model_mesh(
 ) -> Mesh {
     let mut tris = oriented_lifted_mesh.triangles.clone();
 
-    // 1. Skate / Beveled Raft pads (45° sloped edge: top radius = foot_r - thickness)
+    // 1. Connected Web / Lattice Raft (beveled pads + beveled interconnecting bars)
     let h_raft = supports.raft.thickness_mm.max(0.8);
     let bevel_inset = h_raft * (90.0 - supports.raft.bevel_deg).to_radians().tan().max(0.2);
     for foot in &supports.raft.feet {
@@ -131,6 +131,37 @@ pub fn build_supported_model_mesh(
             r_top,
             12,
         );
+    }
+    for link in &supports.raft.links {
+        let dx = link.x2 - link.x1;
+        let dy = link.y2 - link.y1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.2 {
+            continue;
+        }
+        let nx = -dy / len;
+        let ny = dx / len;
+        let hw_bot = (link.width_mm * 0.5).max(0.9);
+        let hw_top = (hw_bot - bevel_inset * 0.6).max(0.55);
+        let b0 = Vec3::new(link.x1 + nx * hw_bot, link.y1 + ny * hw_bot, 0.0);
+        let b1 = Vec3::new(link.x2 + nx * hw_bot, link.y2 + ny * hw_bot, 0.0);
+        let b2 = Vec3::new(link.x2 - nx * hw_bot, link.y2 - ny * hw_bot, 0.0);
+        let b3 = Vec3::new(link.x1 - nx * hw_bot, link.y1 - ny * hw_bot, 0.0);
+        let t0 = Vec3::new(link.x1 + nx * hw_top, link.y1 + ny * hw_top, h_raft);
+        let t1 = Vec3::new(link.x2 + nx * hw_top, link.y2 + ny * hw_top, h_raft);
+        let t2 = Vec3::new(link.x2 - nx * hw_top, link.y2 - ny * hw_top, h_raft);
+        let t3 = Vec3::new(link.x1 - nx * hw_top, link.y1 - ny * hw_top, h_raft);
+        // Bottom
+        tris.push(Triangle { a: b0, b: b2, c: b1 });
+        tris.push(Triangle { a: b0, b: b3, c: b2 });
+        // Top
+        tris.push(Triangle { a: t0, b: t1, c: t2 });
+        tris.push(Triangle { a: t0, b: t2, c: t3 });
+        // Sides
+        for (p0, p1, q1, q0) in [(b0, b1, t1, t0), (b1, b2, t2, t1), (b2, b3, t3, t2), (b3, b0, t0, t3)] {
+            tris.push(Triangle { a: p0, b: p1, c: q1 });
+            tris.push(Triangle { a: p0, b: q1, c: q0 });
+        }
     }
 
     // 2. Parent Trunks
@@ -177,16 +208,14 @@ pub fn build_supported_model_mesh(
         }
     }
 
-    // 4. Selective Thin Cross-Bracing Struts
+    // 4. Selective Thin Cross-Bracing Struts (with watertight joint spheres at both ends)
     for st in &supports.bracing {
-        push_tapered_segment(
-            &mut tris,
-            Vec3::new(st.x1, st.y1, st.z1),
-            Vec3::new(st.x2, st.y2, st.z2),
-            st.diameter_mm * 0.5,
-            st.diameter_mm * 0.5,
-            8,
-        );
+        let p1 = Vec3::new(st.x1, st.y1, st.z1);
+        let p2 = Vec3::new(st.x2, st.y2, st.z2);
+        let r = st.diameter_mm * 0.5;
+        push_uv_sphere(&mut tris, p1, r * 1.05, 5, 8);
+        push_uv_sphere(&mut tris, p2, r * 1.05, 5, 8);
+        push_tapered_segment(&mut tris, p1, p2, r, r, 8);
     }
 
     Mesh { triangles: tris }

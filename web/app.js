@@ -22,6 +22,7 @@ const els = {
   modelsList: document.getElementById("models-list"),
   autoOrient: document.getElementById("auto-orient"),
   autoSupports: document.getElementById("auto-supports"),
+  autoSupportBtn: document.getElementById("auto-support-btn"),
   expNormal: document.getElementById("exp-normal"),
   expBottom: document.getElementById("exp-bottom"),
   expMode: document.getElementById("exp-mode"),
@@ -268,17 +269,31 @@ async function syncModels3D(models) {
       if (m.supports) {
         const { raft, tips, trunks, branches, bracing } = m.supports;
 
-        // 1. Contoured Skate Raft feet (45° bevel)
+        // 1. Connected Web / Lattice Raft (beveled pads + interconnecting bars)
         for (const foot of raft.feet || []) {
           const rBot = Math.max(1.6, foot.radius_mm);
           const rTop = Math.max(0.8, rBot - raft.thickness_mm);
           const fMesh = new THREE.Mesh(
-            new THREE.CylinderGeometry(rTop, rBot, raft.thickness_mm, 10),
+            new THREE.CylinderGeometry(rTop, rBot, raft.thickness_mm, 12),
             raftMat,
           );
           fMesh.position.set(foot.x, raft.thickness_mm / 2, -foot.y);
           fMesh.userData.modelId = m.id;
           group.add(fMesh);
+        }
+        for (const link of raft.links || []) {
+          const dx = link.x2 - link.x1;
+          const dz = -(link.y2 - link.y1);
+          const len = Math.hypot(dx, dz);
+          if (len < 0.2) continue;
+          const bar = new THREE.Mesh(
+            new THREE.BoxGeometry(len, raft.thickness_mm, link.width_mm || 2.2),
+            raftMat,
+          );
+          bar.position.set((link.x1 + link.x2) * 0.5, raft.thickness_mm * 0.5, -(link.y1 + link.y2) * 0.5);
+          bar.rotation.y = -Math.atan2(dz, dx);
+          bar.userData.modelId = m.id;
+          group.add(bar);
         }
 
         // 2. Parent trunks
@@ -334,18 +349,19 @@ async function syncModels3D(models) {
           }
         }
 
-        // 4. Thin selective cross-bracing
+        // 4. Thin selective cross-bracing (with joint spheres at both ends)
         for (const st of bracing || []) {
-          addSegmentMesh(
-            group,
-            new THREE.Vector3(st.x1, st.z1, -st.y1),
-            new THREE.Vector3(st.x2, st.z2, -st.y2),
-            st.diameter_mm * 0.5,
-            st.diameter_mm * 0.5,
-            supportMats.bracing,
-            m.id,
-            6,
-          );
+          const p1 = new THREE.Vector3(st.x1, st.z1, -st.y1);
+          const p2 = new THREE.Vector3(st.x2, st.z2, -st.y2);
+          const r = st.diameter_mm * 0.5;
+          const j1 = new THREE.Mesh(new THREE.SphereGeometry(r * 1.05, 6, 5), supportMats.bracing);
+          j1.position.copy(p1);
+          j1.userData.modelId = m.id;
+          const j2 = new THREE.Mesh(new THREE.SphereGeometry(r * 1.05, 6, 5), supportMats.bracing);
+          j2.position.copy(p2);
+          j2.userData.modelId = m.id;
+          group.add(j1, j2);
+          addSegmentMesh(group, p1, p2, r, r, supportMats.bracing, m.id, 8);
         }
       }
 
@@ -529,8 +545,9 @@ function renderPlate(resp, reloadMeshes = true) {
     name.textContent = m.name;
     const c = m.supports?.counts;
     const pillars = c
-      ? `${c.anchor}A · ${c.light}L · ${c.micro}µ · ${c.bracing_struts} br`
-      : "senza supporti";
+      ? `${c.anchor}A · ${c.light}L · ${c.micro}µ · ${c.bracing_struts} br` +
+        (c.audit_passes ? ` · audit ${c.audit_passes}p` : "")
+      : "preview (senza supporti)";
     const sub = document.createElement("span");
     sub.className = "model-sub";
     sub.textContent = `${m.analysis.volume_cm3.toFixed(1)} cm³ · rot ${m.rx_deg}°/${m.ry_deg}° · ${pillars}`;
@@ -827,6 +844,23 @@ async function init() {
   els.resinSelect.addEventListener("change", saveSettings);
   els.autoOrient.addEventListener("change", saveSettings);
   els.autoSupports.addEventListener("change", saveSettings);
+  els.autoSupportBtn.addEventListener("click", async () => {
+    showError("");
+    els.autoSupportBtn.disabled = true;
+    els.autoSupportBtn.textContent = "Audit layer...";
+    showStatus("Generazione supporti e auto-audit layer-by-layer...");
+    try {
+      const resp = await apiJson("/api/plate/auto-support", { method: "POST" });
+      renderPlate(resp, true);
+      showStatus("");
+    } catch (err) {
+      showStatus("");
+      showError(err.message);
+    } finally {
+      els.autoSupportBtn.disabled = false;
+      els.autoSupportBtn.textContent = "Auto-supporta e Audit";
+    }
+  });
   els.applyAdvBtn.addEventListener("click", saveSettings);
   els.satelliteBtn.addEventListener("click", openInSatellite);
   els.exportBtn.addEventListener("click", exportPlate);

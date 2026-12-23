@@ -139,8 +139,26 @@ async fn plate_upload_orient_support_and_delete_flow() {
     assert_eq!(payload["plate"]["models"].as_array().unwrap().len(), 1);
     let model = &payload["plate"]["models"][0];
     let model_id = model["id"].as_str().unwrap().to_string();
-    assert!(!model["supports"]["pillars"].as_array().unwrap().is_empty());
-    assert!(payload["plate"]["last_triangulation"]["exposure"]["normal_exposure_s"]
+    assert!(model["supports"].is_null(), "Upload must start in preview-first mode");
+
+    let sup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/auto-support")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sup_res.status(), StatusCode::OK);
+    let sup_payload: serde_json::Value =
+        serde_json::from_slice(&sup_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sup_model = &sup_payload["plate"]["models"][0];
+    assert!(!sup_model["supports"]["pillars"].as_array().unwrap().is_empty());
+    assert!(sup_model["supports"]["counts"]["audit_passes"].as_u64().unwrap() >= 1);
+    assert!(sup_payload["plate"]["last_triangulation"]["exposure"]["normal_exposure_s"]
         .as_f64()
         .unwrap()
         > 2.0);

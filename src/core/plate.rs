@@ -94,7 +94,7 @@ impl Default for PlateSettings {
             k_macchina: 1.0,
             vat_preheated: false,
             auto_orient: true,
-            auto_supports: true,
+            auto_supports: false,
         }
     }
 }
