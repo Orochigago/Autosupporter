@@ -297,6 +297,15 @@ async fn get_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>,
         .lock()
         .map_err(|_| lock_err("plate state lock poisoned"))?;
     store.refresh_capacity_and_collisions(&eng);
+    if !store.state.models.is_empty()
+        && store
+            .state
+            .last_triangulation
+            .as_ref()
+            .is_some_and(|t| t.peel_thermal.total_lift_distance_mm <= 0.0)
+    {
+        let _ = store.recompute_global_triangulation_if_stale(&eng);
+    }
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
         sidecars: sidecar_status(),

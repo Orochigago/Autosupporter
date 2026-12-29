@@ -681,6 +681,15 @@ impl PlateStore {
         };
     }
 
+    pub fn recompute_global_triangulation_if_stale(
+        &mut self,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        self.refresh_global_triangulation_only(engine)?;
+        self.save()?;
+        Ok(())
+    }
+
     fn refresh_global_triangulation_only(
         &mut self,
         engine: &TriangulationEngine,
