@@ -12,16 +12,26 @@ use crate::core::models::{
     MeshMetrics, PrinterSpec, ResinColor, TriangulationRequest, TriangulationResult,
 };
 use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
-use crate::core::support_mesh::build_supported_model_mesh;
+use crate::core::support_mesh::{build_supported_model_mesh, push_raft_link_bar};
 use crate::core::supports::{
     apply_calibration_to_success_score, detect_islands_for_mesh, generate_supports,
-    DetectedIsland, GeneratedSupports, DEFAULT_RAFT_CLEARANCE_MM,
+    DetectedIsland, GeneratedSupports, RaftLink, DEFAULT_RAFT_CLEARANCE_MM,
     MULTI_PLATE_RAFT_CLEARANCE_MM,
 };
 
 const INTER_MODEL_GAP_MM: f64 = 2.0;
+const UNIFIED_RAFT_GAP_MM: f64 = 0.8;
 const PROJECTED_RAFT_MARGIN_MM: f64 = 2.5;
 const REFERENCE_MINI_FOOTPRINT_MM: [f64; 2] = [34.0, 34.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrangeAnchor {
+    #[default]
+    Center,
+    Side,
+    Corner,
+}
 
 #[derive(Debug, Error)]
 pub enum PlateError {
@@ -39,6 +49,13 @@ pub enum PlateError {
     EmptyPlate,
     #[error("{0} model(s) exceed the build plate bounds; remove or rearrange them before exporting")]
     OverflowOnPlate(usize),
+    #[error("Auto-disponi annullato: i modelli supportati ({req_w:.1}×{req_d:.1} mm) strabordano dall'area utile del piatto ({usable_w:.1}×{usable_d:.1} mm).")]
+    ArrangeOverflow {
+        req_w: f64,
+        req_d: f64,
+        usable_w: f64,
+        usable_d: f64,
+    },
 }
 
 fn default_scale() -> f64 {
@@ -148,6 +165,10 @@ pub struct PlateState {
     pub last_triangulation: Option<TriangulationResult>,
     #[serde(default)]
     pub capacity: PlateCapacity,
+    #[serde(default)]
+    pub unified_raft_model_ids: Vec<String>,
+    #[serde(default)]
+    pub shared_raft_links: Vec<RaftLink>,
 }
 
 impl Default for PlateState {
@@ -158,6 +179,8 @@ impl Default for PlateState {
             models: Vec::new(),
             last_triangulation: None,
             capacity: PlateCapacity::default(),
+            unified_raft_model_ids: Vec::new(),
+            shared_raft_links: Vec::new(),
         }
     }
 }
@@ -440,7 +463,164 @@ impl PlateStore {
     }
 
     pub fn arrange_plate(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
-        self.auto_arrange(engine)?;
+        self.arrange_plate_with_options(ArrangeAnchor::Center, None, engine)
+    }
+
+    /// Strict collision-free 2D arrangement for supported models:
+    /// - Uses exact asymmetric bounds of model + supports + raft so neither models nor supports collide.
+    /// - Places the packed block at `Center`, `Side`, or `Corner`.
+    /// - If `unified_raft_ids` has >= 2 models, packs them tightly (`0.8 mm` gap) and unites their
+    ///   rafts with shared beveled bridge links (`shared_raft_links`).
+    /// - On overflow beyond the usable plate area, cancels WITHOUT modifying any position and returns Err.
+    pub fn arrange_plate_with_options(
+        &mut self,
+        anchor: ArrangeAnchor,
+        unified_raft_ids: Option<Vec<String>>,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        if self.state.models.is_empty() {
+            return Ok(());
+        }
+        let Some(printer) = engine.db().find_printer(&self.state.settings.printer_id) else {
+            return Err(PlateError::Engine(EngineError::UnknownPrinter(
+                self.state.settings.printer_id.clone(),
+            )));
+        };
+        let usable_w = (printer.build_volume_mm.x - 2.0 * printer.safe_margin_mm).max(10.0);
+        let usable_d = (printer.build_volume_mm.y - 2.0 * printer.safe_margin_mm).max(10.0);
+
+        let merge_set: Vec<usize> = match unified_raft_ids {
+            Some(ids) if ids.len() >= 2 => self
+                .state
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| ids.contains(&m.id))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let has_unified = merge_set.len() >= 2;
+        let gap = if has_unified {
+            UNIFIED_RAFT_GAP_MM
+        } else {
+            INTER_MODEL_GAP_MM
+        };
+
+        // Pack every model into a local shelf layout [0..pack_w, 0..pack_d].
+        // Unified models are grouped first so they sit adjacent to each other.
+        let mut order: Vec<usize> = (0..self.state.models.len()).collect();
+        order.sort_by(|&a, &b| {
+            let a_in = merge_set.contains(&a);
+            let b_in = merge_set.contains(&b);
+            b_in.cmp(&a_in).then_with(|| {
+                let (_, _, y0a, y1a) = model_footprint_bounds(&self.state.models[a]);
+                let (_, _, y0b, y1b) = model_footprint_bounds(&self.state.models[b]);
+                (y1b - y0b)
+                    .partial_cmp(&(y1a - y0a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+
+        let mut rows: Vec<(f64, Vec<(usize, f64, f64, f64, f64)>)> = Vec::new();
+        let mut curr_row: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+        let mut curr_w = 0.0_f64;
+        let mut curr_d = 0.0_f64;
+
+        for idx in order {
+            let (min_x, max_x, min_y, max_y) = model_footprint_bounds(&self.state.models[idx]);
+            let w = (max_x - min_x).max(0.5);
+            let d = (max_y - min_y).max(0.5);
+            let row_gap = if curr_row.is_empty() { 0.0 } else { gap };
+            if !curr_row.is_empty() && curr_w + row_gap + w > usable_w {
+                rows.push((curr_d, std::mem::take(&mut curr_row)));
+                curr_w = w;
+                curr_d = d;
+                curr_row.push((idx, min_x, max_x, min_y, max_y));
+            } else {
+                curr_w += row_gap + w;
+                curr_d = curr_d.max(d);
+                curr_row.push((idx, min_x, max_x, min_y, max_y));
+            }
+        }
+        if !curr_row.is_empty() {
+            rows.push((curr_d, curr_row));
+        }
+
+        let pack_w = rows
+            .iter()
+            .map(|(_, items)| {
+                items
+                    .iter()
+                    .map(|it| (it.2 - it.1).max(0.5))
+                    .sum::<f64>()
+                    + gap * (items.len().saturating_sub(1) as f64)
+            })
+            .fold(0.0_f64, f64::max);
+        let pack_d = rows.iter().map(|(rd, _)| *rd).sum::<f64>()
+            + gap * (rows.len().saturating_sub(1) as f64);
+
+        // Strict overflow check: cancel cleanly without mutating any model position.
+        if pack_w > usable_w + 0.05 || pack_d > usable_d + 0.05 {
+            return Err(PlateError::ArrangeOverflow {
+                req_w: round2(pack_w),
+                req_d: round2(pack_d),
+                usable_w: round2(usable_w),
+                usable_d: round2(usable_d),
+            });
+        }
+
+        let origin_y_top = match anchor {
+            ArrangeAnchor::Center | ArrangeAnchor::Side => pack_d * 0.5,
+            ArrangeAnchor::Corner => -usable_d * 0.5 + pack_d,
+        };
+
+        let mut candidate_positions = vec![(0.0_f64, 0.0_f64); self.state.models.len()];
+        let mut cursor_y = origin_y_top;
+
+        for (rd, items) in rows {
+            let row_w: f64 = items
+                .iter()
+                .map(|it| (it.2 - it.1).max(0.5))
+                .sum::<f64>()
+                + gap * (items.len().saturating_sub(1) as f64);
+            let mut cursor_x = match anchor {
+                ArrangeAnchor::Center => -row_w * 0.5,
+                ArrangeAnchor::Side | ArrangeAnchor::Corner => -usable_w * 0.5,
+            };
+            let target_center_y = cursor_y - rd * 0.5;
+            for (idx, min_x, max_x, min_y, max_y) in items {
+                let w = (max_x - min_x).max(0.5);
+                let target_center_x = cursor_x + w * 0.5;
+                let local_cx = 0.5 * (min_x + max_x);
+                let local_cy = 0.5 * (min_y + max_y);
+                candidate_positions[idx] = (
+                    round2(target_center_x - local_cx),
+                    round2(target_center_y - local_cy),
+                );
+                cursor_x += w + gap;
+            }
+            cursor_y -= rd + gap;
+        }
+
+        // Apply positions atomically after passing bounds validation.
+        for (i, (ox, oy)) in candidate_positions.into_iter().enumerate() {
+            self.state.models[i].offset_x_mm = ox;
+            self.state.models[i].offset_y_mm = oy;
+        }
+
+        // Build shared connecting raft bridges for unified raft mode.
+        if has_unified {
+            self.state.unified_raft_model_ids = merge_set
+                .iter()
+                .map(|&i| self.state.models[i].id.clone())
+                .collect();
+            self.state.shared_raft_links = build_shared_raft_links(&self.state.models, &merge_set);
+        } else {
+            self.state.unified_raft_model_ids.clear();
+            self.state.shared_raft_links.clear();
+        }
+
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
         Ok(())
@@ -611,13 +791,15 @@ impl PlateStore {
         let mut overflow_count = 0usize;
 
         for m in &mut self.state.models {
-            let (w, d) = model_footprint(m);
+            let (l_min_x, l_max_x, l_min_y, l_max_y) = model_footprint_bounds(m);
+            let w = (l_max_x - l_min_x).max(0.5);
+            let d = (l_max_y - l_min_y).max(0.5);
             m.footprint_width_mm = round2(w);
             m.footprint_depth_mm = round2(d);
-            let min_x = m.offset_x_mm - w * 0.5;
-            let max_x = m.offset_x_mm + w * 0.5;
-            let min_y = m.offset_y_mm - d * 0.5;
-            let max_y = m.offset_y_mm + d * 0.5;
+            let min_x = m.offset_x_mm + l_min_x;
+            let max_x = m.offset_x_mm + l_max_x;
+            let min_y = m.offset_y_mm + l_min_y;
+            let max_y = m.offset_y_mm + l_max_y;
             let in_bounds = min_x >= -half_x - 0.15
                 && max_x <= half_x + 0.15
                 && min_y >= -half_y - 0.15
@@ -974,21 +1156,171 @@ impl PlateStore {
                 merged_tris.push(t.translate(m.offset_x_mm, m.offset_y_mm, 0.0));
             }
         }
+        // Include shared unified-raft connector bars in the exported STL mesh.
+        for link in &self.state.shared_raft_links {
+            push_raft_link_bar(&mut merged_tris, link, tri.supports.raft_thickness_mm, tri.supports.raft_bevel_deg);
+        }
         Ok((Mesh { triangles: merged_tris }, tri))
     }
 }
 
-fn model_footprint(m: &PlateModel) -> (f64, f64) {
+/// Exact asymmetric XY bounding box (min_x, max_x, min_y, max_y) in model-local coordinates
+/// covering mesh geometry + raft + every protruding support trunk/branch/tip.
+fn model_footprint_bounds(m: &PlateModel) -> (f64, f64, f64, f64) {
+    let mut min_x = m.analysis.bounds.min.x;
+    let mut max_x = m.analysis.bounds.max.x;
+    let mut min_y = m.analysis.bounds.min.y;
+    let mut max_y = m.analysis.bounds.max.y;
+
     if let Some(sup) = &m.supports {
-        let rw = (sup.raft.max_x - sup.raft.min_x).max(0.0);
-        let rd = (sup.raft.max_y - sup.raft.min_y).max(0.0);
-        (m.analysis.bounds.size_mm.x.max(rw), m.analysis.bounds.size_mm.y.max(rd))
+        if sup.raft.max_x > sup.raft.min_x {
+            min_x = min_x.min(sup.raft.min_x);
+            max_x = max_x.max(sup.raft.max_x);
+        }
+        if sup.raft.max_y > sup.raft.min_y {
+            min_y = min_y.min(sup.raft.min_y);
+            max_y = max_y.max(sup.raft.max_y);
+        }
+        for t in &sup.tips {
+            let r = t.tip_diameter_mm * 0.5;
+            min_x = min_x.min(t.x - r);
+            max_x = max_x.max(t.x + r);
+            min_y = min_y.min(t.y - r);
+            max_y = max_y.max(t.y + r);
+        }
+        for tr in &sup.trunks {
+            let r = tr.lower_diameter_mm * 0.5;
+            min_x = min_x.min(tr.base_x - r);
+            max_x = max_x.max(tr.base_x + r);
+            min_y = min_y.min(tr.base_y - r);
+            max_y = max_y.max(tr.base_y + r);
+        }
+        for br in &sup.branches {
+            let r = br.diameter_mm * 0.5;
+            for (px, py) in [(br.start_x, br.start_y), (br.end_x, br.end_y)] {
+                min_x = min_x.min(px - r);
+                max_x = max_x.max(px + r);
+                min_y = min_y.min(py - r);
+                max_y = max_y.max(py + r);
+            }
+            if let (Some(mx), Some(my)) = (br.mid_x, br.mid_y) {
+                min_x = min_x.min(mx - r);
+                max_x = max_x.max(mx + r);
+                min_y = min_y.min(my - r);
+                max_y = max_y.max(my + r);
+            }
+        }
     } else {
-        (
-            m.analysis.bounds.size_mm.x + 2.0 * PROJECTED_RAFT_MARGIN_MM,
-            m.analysis.bounds.size_mm.y + 2.0 * PROJECTED_RAFT_MARGIN_MM,
-        )
+        min_x -= PROJECTED_RAFT_MARGIN_MM;
+        max_x += PROJECTED_RAFT_MARGIN_MM;
+        min_y -= PROJECTED_RAFT_MARGIN_MM;
+        max_y += PROJECTED_RAFT_MARGIN_MM;
     }
+    (min_x, max_x, min_y, max_y)
+}
+
+fn model_footprint(m: &PlateModel) -> (f64, f64) {
+    let (x0, x1, y0, y1) = model_footprint_bounds(m);
+    ((x1 - x0).max(0.5), (y1 - y0).max(0.5))
+}
+
+/// Unites the rafts of all models in `merge_indices` via Prim's MST over closest foot/center pairs.
+fn build_shared_raft_links(models: &[PlateModel], merge_indices: &[usize]) -> Vec<RaftLink> {
+    let k = merge_indices.len();
+    if k < 2 {
+        return Vec::new();
+    }
+    let anchor_pts = |m: &PlateModel| -> Vec<(f64, f64)> {
+        if let Some(sup) = &m.supports {
+            if !sup.raft.feet.is_empty() {
+                return sup
+                    .raft
+                    .feet
+                    .iter()
+                    .map(|f| (m.offset_x_mm + f.x, m.offset_y_mm + f.y))
+                    .collect();
+            }
+        }
+        vec![(m.offset_x_mm, m.offset_y_mm)]
+    };
+
+    let pts: Vec<Vec<(f64, f64)>> = merge_indices.iter().map(|&i| anchor_pts(&models[i])).collect();
+    let closest_pair = |a: usize, b: usize| -> ((f64, f64), (f64, f64), f64) {
+        let mut best = (pts[a][0], pts[b][0], f64::INFINITY);
+        for &pa in &pts[a] {
+            for &pb in &pts[b] {
+                let d = (pb.0 - pa.0).hypot(pb.1 - pa.1);
+                if d < best.2 {
+                    best = (pa, pb, d);
+                }
+            }
+        }
+        best
+    };
+
+    let mut in_tree = vec![false; k];
+    in_tree[0] = true;
+    let mut links = Vec::new();
+
+    for _ in 1..k {
+        let mut best_edge: Option<(usize, (f64, f64), (f64, f64), f64)> = None;
+        for i in 0..k {
+            if !in_tree[i] {
+                continue;
+            }
+            for j in 0..k {
+                if in_tree[j] {
+                    continue;
+                }
+                let (pa, pb, d) = closest_pair(i, j);
+                if best_edge.is_none_or(|(_, _, _, bd)| d < bd) {
+                    best_edge = Some((j, pa, pb, d));
+                }
+            }
+        }
+        if let Some((j, pa, pb, _)) = best_edge {
+            in_tree[j] = true;
+            links.push(RaftLink {
+                x1: round2(pa.0),
+                y1: round2(pa.1),
+                x2: round2(pb.0),
+                y2: round2(pb.1),
+                width_mm: 3.0,
+            });
+            // Add a second parallel bridge if models have multiple feet for torsional rigidity
+            if pts[j].len() >= 2 {
+                let mut second: Option<((f64, f64), (f64, f64), f64)> = None;
+                for (ii, &in_i) in in_tree.iter().enumerate() {
+                    if !in_i || ii == j {
+                        continue;
+                    }
+                    for &p1 in &pts[ii] {
+                        for &p2 in &pts[j] {
+                            let same = (p1.0 - pa.0).hypot(p1.1 - pa.1) < 2.0
+                                && (p2.0 - pb.0).hypot(p2.1 - pb.1) < 2.0;
+                            if same {
+                                continue;
+                            }
+                            let d = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+                            if d < 28.0 && second.is_none_or(|(_, _, bd)| d < bd) {
+                                second = Some((p1, p2, d));
+                            }
+                        }
+                    }
+                }
+                if let Some((s1, s2, _)) = second {
+                    links.push(RaftLink {
+                        x1: round2(s1.0),
+                        y1: round2(s1.1),
+                        x2: round2(s2.0),
+                        y2: round2(s2.1),
+                        width_mm: 2.6,
+                    });
+                }
+            }
+        }
+    }
+    links
 }
 
 fn compute_max_miniatures(printer: &PrinterSpec, fp: [f64; 2]) -> usize {

@@ -19,6 +19,7 @@ const state = {
   printers: [],
   resins: [],
   resinCategory: "all",
+  arrangeAnchor: "center",
   plate: null,
   selectedId: null,
   tool: "orbit", // "orbit" | "move"
@@ -57,6 +58,13 @@ const els = {
   toolOrbit: document.getElementById("tool-orbit"),
   toolMove: document.getElementById("tool-move"),
   arrangeBtn: document.getElementById("arrange-btn"),
+  arrangePopover: document.getElementById("arrange-popover"),
+  arrangeAnchorBar: document.getElementById("arrange-anchor-bar"),
+  unifiedRaftToggle: document.getElementById("unified-raft-toggle"),
+  unifiedRaftList: document.getElementById("unified-raft-list"),
+  arrangeError: document.getElementById("arrange-error"),
+  arrangeCancelBtn: document.getElementById("arrange-cancel-btn"),
+  arrangeApplyBtn: document.getElementById("arrange-apply-btn"),
   resetCamBtn: document.getElementById("reset-cam-btn"),
   transformBar: document.getElementById("transform-bar"),
   selModelName: document.getElementById("sel-model-name"),
@@ -124,7 +132,8 @@ scene.add(rimLight);
 
 const plateGroup = new THREE.Group();
 const modelsGroup = new THREE.Group();
-scene.add(plateGroup, modelsGroup);
+const sharedRaftGroup = new THREE.Group();
+scene.add(plateGroup, sharedRaftGroup, modelsGroup);
 
 const stlLoader = new STLLoader();
 const raycaster = new THREE.Raycaster();
@@ -780,6 +789,7 @@ function renderPlate(resp, reloadMeshes = true) {
     els.advTableBody.innerHTML = "";
   }
 
+  renderSharedRaftLinks(resp.plate);
   if (reloadMeshes) {
     syncModels3D(models);
   } else {
@@ -937,12 +947,89 @@ async function duplicateSelected() {
   }
 }
 
+function renderSharedRaftLinks(plate) {
+  sharedRaftGroup.clear();
+  const links = plate?.shared_raft_links || [];
+  const hRaft = plate?.last_triangulation?.supports?.raft_thickness_mm || 0.5;
+  for (const link of links) {
+    const dx = link.x2 - link.x1;
+    const dz = -(link.y2 - link.y1);
+    const len = Math.hypot(dx, dz);
+    if (len < 0.2) continue;
+    const bar = new THREE.Mesh(
+      new THREE.BoxGeometry(len, hRaft, link.width_mm || 2.8),
+      raftMat,
+    );
+    bar.position.set(
+      (link.x1 + link.x2) * 0.5,
+      hRaft * 0.5,
+      -(link.y1 + link.y2) * 0.5,
+    );
+    bar.rotation.y = -Math.atan2(dz, dx);
+    sharedRaftGroup.add(bar);
+  }
+}
+
+function updateUnifiedRaftChecklist() {
+  els.unifiedRaftList.innerHTML = "";
+  const models = state.plate?.models || [];
+  const existingUnified = new Set(state.plate?.unified_raft_model_ids || []);
+  for (const m of models) {
+    const lbl = document.createElement("label");
+    lbl.className = "toggle-row";
+    lbl.style.fontSize = "12px";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = m.id;
+    cb.checked = existingUnified.size > 0 ? existingUnified.has(m.id) : true;
+    const span = document.createElement("span");
+    span.textContent = m.name;
+    lbl.append(cb, span);
+    els.unifiedRaftList.appendChild(lbl);
+  }
+}
+
+function setArrangeOpen(open) {
+  els.arrangePopover.hidden = !open;
+  els.arrangeBtn.setAttribute("aria-expanded", String(open));
+  els.arrangeError.hidden = true;
+  if (open) {
+    updateUnifiedRaftChecklist();
+    els.unifiedRaftList.hidden = !els.unifiedRaftToggle.checked;
+  }
+}
+
 async function arrangePlate() {
+  els.arrangeError.hidden = true;
   showError("");
+  let unifiedIds = null;
+  if (els.unifiedRaftToggle.checked) {
+    unifiedIds = [...els.unifiedRaftList.querySelectorAll("input:checked")].map((el) => el.value);
+    if (unifiedIds.length < 2) {
+      els.arrangeError.textContent = "Seleziona almeno 2 modelli per creare una zattera unica.";
+      els.arrangeError.hidden = false;
+      return;
+    }
+  }
   try {
-    const resp = await apiJson("/api/plate/arrange", { method: "POST" });
-    renderPlate(resp, false);
+    const resp = await apiJson("/api/plate/arrange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        anchor: state.arrangeAnchor,
+        unified_raft_model_ids: unifiedIds,
+      }),
+    });
+    setArrangeOpen(false);
+    renderPlate(resp, true);
+    showStatus(
+      unifiedIds
+        ? `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`
+        : "Auto-disponi completato senza collisioni.",
+    );
   } catch (err) {
+    els.arrangeError.textContent = err.message;
+    els.arrangeError.hidden = false;
     showError(err.message);
   }
 }
@@ -1094,7 +1181,20 @@ async function init() {
   els.exportBtn.addEventListener("click", exportPlate);
   els.toolOrbit.addEventListener("click", () => setTool("orbit"));
   els.toolMove.addEventListener("click", () => setTool("move"));
-  els.arrangeBtn.addEventListener("click", arrangePlate);
+  els.arrangeBtn.addEventListener("click", () => setArrangeOpen(els.arrangePopover.hidden));
+  els.arrangeCancelBtn.addEventListener("click", () => setArrangeOpen(false));
+  els.arrangeApplyBtn.addEventListener("click", arrangePlate);
+  els.unifiedRaftToggle.addEventListener("change", () => {
+    els.unifiedRaftList.hidden = !els.unifiedRaftToggle.checked;
+  });
+  for (const btn of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
+    btn.addEventListener("click", () => {
+      state.arrangeAnchor = btn.dataset.anchor;
+      for (const b of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+    });
+  }
   els.resetCamBtn.addEventListener("click", () => {
     resetCamera(state.printers.find((p) => p.id === els.printerSelect.value));
   });

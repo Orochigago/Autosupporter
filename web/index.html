@@ -147,8 +147,27 @@
           <button id="tool-orbit" type="button" class="tool-btn active" data-tool="orbit">Orbita</button>
           <button id="tool-move" type="button" class="tool-btn" data-tool="move">Sposta</button>
           <span class="hud-sep" aria-hidden="true">|</span>
-          <button id="arrange-btn" type="button" class="tool-btn">Auto-disponi</button>
+          <button id="arrange-btn" type="button" class="tool-btn" aria-expanded="false" aria-controls="arrange-popover">Auto-disponi</button>
           <button id="reset-cam-btn" type="button" class="tool-btn">Vista iso</button>
+        </div>
+
+        <div id="arrange-popover" class="arrange-popover" role="dialog" aria-label="Opzioni auto-disponi" hidden>
+          <div class="arrange-title">Posizione sul piatto</div>
+          <div class="pill-bar" id="arrange-anchor-bar">
+            <button type="button" class="pill-btn active" data-anchor="center">Al centro</button>
+            <button type="button" class="pill-btn" data-anchor="side">Di lato</button>
+            <button type="button" class="pill-btn" data-anchor="corner">In un angolo</button>
+          </div>
+          <label class="toggle-row" for="unified-raft-toggle" style="margin-top: 6px;">
+            <input id="unified-raft-toggle" type="checkbox" />
+            <span>Zattera unica (accorpa e collega)</span>
+          </label>
+          <div id="unified-raft-list" class="unified-raft-list" hidden></div>
+          <div id="arrange-error" class="inline-error" role="alert" hidden></div>
+          <div class="arrange-actions">
+            <button id="arrange-cancel-btn" type="button" class="btn-ghost">Annulla</button>
+            <button id="arrange-apply-btn" type="button" class="btn-primary">Applica</button>
+          </div>
         </div>
 
         <div id="transform-bar" class="transform-bar" hidden>

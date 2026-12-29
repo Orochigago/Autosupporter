@@ -1,7 +1,7 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::core::mesh::{Mesh, Triangle, Vec3};
-use crate::core::supports::GeneratedSupports;
+use crate::core::supports::{GeneratedSupports, RaftLink};
 
 /// Appends a tapered cylinder / frustum between two 3D points into `tris`.
 fn push_tapered_segment(
@@ -109,6 +109,38 @@ fn push_uv_sphere(
     }
 }
 
+/// Appends a single watertight beveled raft connector bar at Z=[0..h_raft].
+pub fn push_raft_link_bar(tris: &mut Vec<Triangle>, link: &RaftLink, h_raft: f64, bevel_deg: f64) {
+    let h = h_raft.max(0.3);
+    let bevel_inset = h * (90.0 - bevel_deg).to_radians().tan().max(0.2);
+    let dx = link.x2 - link.x1;
+    let dy = link.y2 - link.y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.2 {
+        return;
+    }
+    let nx = -dy / len;
+    let ny = dx / len;
+    let hw_bot = (link.width_mm * 0.5).max(0.9);
+    let hw_top = (hw_bot - bevel_inset * 0.6).max(0.55);
+    let b0 = Vec3::new(link.x1 + nx * hw_bot, link.y1 + ny * hw_bot, 0.0);
+    let b1 = Vec3::new(link.x2 + nx * hw_bot, link.y2 + ny * hw_bot, 0.0);
+    let b2 = Vec3::new(link.x2 - nx * hw_bot, link.y2 - ny * hw_bot, 0.0);
+    let b3 = Vec3::new(link.x1 - nx * hw_bot, link.y1 - ny * hw_bot, 0.0);
+    let t0 = Vec3::new(link.x1 + nx * hw_top, link.y1 + ny * hw_top, h);
+    let t1 = Vec3::new(link.x2 + nx * hw_top, link.y2 + ny * hw_top, h);
+    let t2 = Vec3::new(link.x2 - nx * hw_top, link.y2 - ny * hw_top, h);
+    let t3 = Vec3::new(link.x1 - nx * hw_top, link.y1 - ny * hw_top, h);
+    tris.push(Triangle { a: b0, b: b2, c: b1 });
+    tris.push(Triangle { a: b0, b: b3, c: b2 });
+    tris.push(Triangle { a: t0, b: t1, c: t2 });
+    tris.push(Triangle { a: t0, b: t2, c: t3 });
+    for (p0, p1, q1, q0) in [(b0, b1, t1, t0), (b1, b2, t2, t1), (b2, b3, t3, t2), (b3, b0, t0, t3)] {
+        tris.push(Triangle { a: p0, b: p1, c: q1 });
+        tris.push(Triangle { a: p0, b: q1, c: q0 });
+    }
+}
+
 /// Synthesizes watertight 3D triangle geometry for all generated supports and beveled skate raft,
 /// and merges it with `oriented_lifted_mesh` for export to ELEGOO SatelLite / slicers.
 pub fn build_supported_model_mesh(
@@ -133,35 +165,7 @@ pub fn build_supported_model_mesh(
         );
     }
     for link in &supports.raft.links {
-        let dx = link.x2 - link.x1;
-        let dy = link.y2 - link.y1;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len < 0.2 {
-            continue;
-        }
-        let nx = -dy / len;
-        let ny = dx / len;
-        let hw_bot = (link.width_mm * 0.5).max(0.9);
-        let hw_top = (hw_bot - bevel_inset * 0.6).max(0.55);
-        let b0 = Vec3::new(link.x1 + nx * hw_bot, link.y1 + ny * hw_bot, 0.0);
-        let b1 = Vec3::new(link.x2 + nx * hw_bot, link.y2 + ny * hw_bot, 0.0);
-        let b2 = Vec3::new(link.x2 - nx * hw_bot, link.y2 - ny * hw_bot, 0.0);
-        let b3 = Vec3::new(link.x1 - nx * hw_bot, link.y1 - ny * hw_bot, 0.0);
-        let t0 = Vec3::new(link.x1 + nx * hw_top, link.y1 + ny * hw_top, h_raft);
-        let t1 = Vec3::new(link.x2 + nx * hw_top, link.y2 + ny * hw_top, h_raft);
-        let t2 = Vec3::new(link.x2 - nx * hw_top, link.y2 - ny * hw_top, h_raft);
-        let t3 = Vec3::new(link.x1 - nx * hw_top, link.y1 - ny * hw_top, h_raft);
-        // Bottom
-        tris.push(Triangle { a: b0, b: b2, c: b1 });
-        tris.push(Triangle { a: b0, b: b3, c: b2 });
-        // Top
-        tris.push(Triangle { a: t0, b: t1, c: t2 });
-        tris.push(Triangle { a: t0, b: t2, c: t3 });
-        // Sides
-        for (p0, p1, q1, q0) in [(b0, b1, t1, t0), (b1, b2, t2, t1), (b2, b3, t3, t2), (b3, b0, t0, t3)] {
-            tris.push(Triangle { a: p0, b: p1, c: q1 });
-            tris.push(Triangle { a: p0, b: q1, c: q0 });
-        }
+        push_raft_link_bar(&mut tris, link, h_raft, supports.raft.bevel_deg);
     }
 
     // 2. Parent Trunks

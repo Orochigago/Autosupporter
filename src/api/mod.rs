@@ -14,7 +14,9 @@ use tower_http::services::ServeDir;
 use crate::core::calibration::{apply_feedback, CalibrationAdjustment, CalibrationState, PrintFeedback};
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, TriangulationResult};
-use crate::core::plate::{ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore};
+use crate::core::plate::{
+    ArrangeAnchor, ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore,
+};
 use crate::core::satellite::{export_plate_for_satellite, SatelliteExportReport};
 use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
@@ -109,6 +111,14 @@ pub struct FillPlateRequest {
     pub count: Option<usize>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArrangeRequest {
+    #[serde(default)]
+    pub anchor: ArrangeAnchor,
+    #[serde(default)]
+    pub unified_raft_model_ids: Option<Vec<String>>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -186,7 +196,10 @@ fn map_plate_err(e: PlateError) -> ApiError {
             message: e.to_string(),
             details: None,
         },
-        PlateError::Mesh(_) | PlateError::EmptyPlate | PlateError::OverflowOnPlate(_) => ApiError {
+        PlateError::Mesh(_)
+        | PlateError::EmptyPlate
+        | PlateError::OverflowOnPlate(_)
+        | PlateError::ArrangeOverflow { .. } => ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code: "VALIDATION_ERROR",
             message: e.to_string(),
@@ -448,7 +461,20 @@ async fn duplicate_plate_model(
     }))
 }
 
-async fn arrange_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
+async fn arrange_plate(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let req: ArrangeRequest = if body.is_empty() {
+        ArrangeRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: format!("invalid arrange request: {e}"),
+            details: None,
+        })?
+    };
     let eng = state
         .engine
         .read()
@@ -457,7 +483,9 @@ async fn arrange_plate(State(state): State<AppState>) -> Result<Json<PlateRespon
         .plate
         .lock()
         .map_err(|_| lock_err("plate state lock poisoned"))?;
-    store.arrange_plate(&eng).map_err(map_plate_err)?;
+    store
+        .arrange_plate_with_options(req.anchor, req.unified_raft_model_ids, &eng)
+        .map_err(map_plate_err)?;
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
         sidecars: sidecar_status(),

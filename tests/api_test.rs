@@ -324,3 +324,131 @@ async fn plate_capacity_scales_across_printers_and_user_preset_saves() {
         .unwrap();
     assert_eq!(preset_res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn arrange_supports_anchor_unified_raft_and_cancels_on_overflow() {
+    let app = test_app("arrange_opts");
+    let stl = cube_ascii_stl(35.0);
+
+    // Upload 2 models (each ~40x40 mm with projected margin)
+    let mut ids = Vec::new();
+    for name in ["a.stl", "b.stl"] {
+        let up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plate/models?name={name}"))
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(stl.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&up.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        ids.push(
+            j["plate"]["models"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    // 1. Arrange at corner without unified raft
+    let corner_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/arrange")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"anchor":"corner"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(corner_res.status(), StatusCode::OK);
+    let corner_json: serde_json::Value =
+        serde_json::from_slice(&corner_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    for m in corner_json["plate"]["models"].as_array().unwrap() {
+        assert_eq!(m["in_bounds"], true);
+        assert_eq!(m["collides_other"], false);
+        assert!(m["offset_x_mm"].as_f64().unwrap() < 0.0);
+        assert!(m["offset_y_mm"].as_f64().unwrap() < 0.0);
+    }
+
+    // 2. Arrange at side with unified raft connecting both models
+    let unified_body = serde_json::json!({
+        "anchor": "side",
+        "unified_raft_model_ids": ids
+    });
+    let uni_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/arrange")
+                .header("content-type", "application/json")
+                .body(Body::from(unified_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uni_res.status(), StatusCode::OK);
+    let uni_json: serde_json::Value =
+        serde_json::from_slice(&uni_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(!uni_json["plate"]["shared_raft_links"].as_array().unwrap().is_empty());
+    let saved_x0 = uni_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
+
+    // 3. Overflow check: scale first model up to 4.5x on Mars/Saturn -> must reject 422 & NOT mutate positions
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/plate/models/{}", ids[0]))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"scale":4.5}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let before = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let before_json: serde_json::Value =
+        serde_json::from_slice(&before.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let bx0 = before_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
+    let _ = saved_x0;
+
+    let ov_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/arrange")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"anchor":"center"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ov_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let after = app
+        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ax0 = after_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
+    assert!((ax0 - bx0).abs() < 1e-6, "overflow arrange must cancel without moving models!");
+}
