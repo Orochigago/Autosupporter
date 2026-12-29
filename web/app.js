@@ -21,6 +21,7 @@ const state = {
   resinCategory: "all",
   arrangeAnchor: "center",
   arrangeRaftMode: "individual",
+  arrangeUnified: false,
   plate: null,
   selectedId: null,
   tool: "orbit", // "orbit" | "move"
@@ -60,9 +61,11 @@ const els = {
   toolMove: document.getElementById("tool-move"),
   arrangeBtn: document.getElementById("arrange-btn"),
   arrangePopover: document.getElementById("arrange-popover"),
-  arrangeAnchorBar: document.getElementById("arrange-anchor-bar"),
-  arrangeRaftBar: document.getElementById("arrange-raft-bar"),
+  arrangeUnifiedBar: document.getElementById("arrange-unified-bar"),
+  arrangeStep2: document.getElementById("arrange-step2"),
   unifiedRaftList: document.getElementById("unified-raft-list"),
+  arrangeError2: document.getElementById("arrange-error2"),
+  arrangeRaftBar: document.getElementById("arrange-raft-bar"),
   arrangeError: document.getElementById("arrange-error"),
   arrangeCancelBtn: document.getElementById("arrange-cancel-btn"),
   arrangeApplyBtn: document.getElementById("arrange-apply-btn"),
@@ -1071,24 +1074,43 @@ function setArrangeOpen(open) {
   els.arrangePopover.hidden = !open;
   els.arrangeBtn.setAttribute("aria-expanded", String(open));
   els.arrangeError.hidden = true;
+  els.arrangeError2.hidden = true;
   if (open) {
-    // Unified raft checklist no longer needed - unified mode auto-merges all models
-    els.unifiedRaftList.hidden = true;
+    // Reset to step 1
+    state.arrangeUnified = false;
+    state.arrangeRaftMode = "individual";
+    els.arrangeStep2.hidden = true;
+    updateUnifiedRaftChecklist();
+    // Reset UI pills
+    for (const b of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
+      b.classList.toggle("active", b.dataset.unified === "no");
+    }
+    for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
+      b.classList.toggle("active", b.dataset.raft === "individual");
+    }
   }
 }
 
 async function arrangePlate() {
   els.arrangeError.hidden = true;
+  els.arrangeError2.hidden = true;
   showError("");
   let unifiedIds = null;
-  if (state.arrangeRaftMode === "unified") {
-    // Auto-include all models in unified raft (no manual selection needed)
-    unifiedIds = (state.plate?.models || []).map((m) => m.id);
+  if (state.arrangeUnified) {
+    // Get selected models from checklist
+    unifiedIds = [...els.unifiedRaftList.querySelectorAll("input:checked")].map((el) => el.value);
     if (unifiedIds.length < 2) {
-      els.arrangeError.textContent = "Servono almeno 2 modelli per la zattera unica.";
-      els.arrangeError.hidden = false;
+      els.arrangeError2.textContent = "Seleziona almeno 2 modelli per la zattera unica.";
+      els.arrangeError2.hidden = false;
       return;
     }
+  }
+  // Determine raft mode based on selection
+  let raftMode = "individual";
+  if (state.arrangeUnified) {
+    raftMode = "unified";
+  } else {
+    raftMode = state.arrangeRaftMode;
   }
   try {
     const resp = await apiJson("/api/plate/arrange", {
@@ -1097,16 +1119,16 @@ async function arrangePlate() {
       body: JSON.stringify({
         anchor: state.arrangeAnchor,
         unified_raft_model_ids: unifiedIds,
-        raft_mode: state.arrangeRaftMode,
+        raft_mode: raftMode,
       }),
     });
     setArrangeOpen(false);
     renderPlate(resp, true);
     const outside = resp.plate.models.filter((m) => !m.in_bounds).length;
     let statusMsg;
-    if (state.arrangeRaftMode === "unified") {
+    if (state.arrangeUnified) {
       statusMsg = `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`;
-    } else if (state.arrangeRaftMode === "grid") {
+    } else if (raftMode === "grid") {
       statusMsg = outside > 0
         ? `Auto-disponi (griglia) completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
         : "Auto-disponi (griglia) completato senza collisioni.";
@@ -1275,20 +1297,35 @@ async function init() {
   els.arrangeBtn.addEventListener("click", () => setArrangeOpen(els.arrangePopover.hidden));
   els.arrangeCancelBtn.addEventListener("click", () => setArrangeOpen(false));
   els.arrangeApplyBtn.addEventListener("click", arrangePlate);
+  // Step 1: Zattera unica? (No/Sì)
+  for (const btn of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
+    btn.addEventListener("click", () => {
+      state.arrangeUnified = btn.dataset.unified === "yes";
+      for (const b of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+      // Show/hide step 2 (checklist)
+      els.arrangeStep2.hidden = !state.arrangeUnified;
+      // If unified, force raft mode to "unified"
+      if (state.arrangeUnified) {
+        state.arrangeRaftMode = "unified";
+        for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
+          b.classList.toggle("active", b.dataset.raft === "unified");
+        }
+      } else {
+        // Default to individual when not unified
+        state.arrangeRaftMode = "individual";
+        for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
+          b.classList.toggle("active", b.dataset.raft === "individual");
+        }
+      }
+    });
+  }
+  // Step 3: Quale tipo di zattera? (Individuali/Griglia quadrata/Unica)
   for (const btn of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
     btn.addEventListener("click", () => {
       state.arrangeRaftMode = btn.dataset.raft;
       for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
-        b.classList.toggle("active", b === btn);
-      }
-      // Unified raft checklist no longer used - always hidden
-      els.unifiedRaftList.hidden = true;
-    });
-  }
-  for (const btn of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
-    btn.addEventListener("click", () => {
-      state.arrangeAnchor = btn.dataset.anchor;
-      for (const b of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
         b.classList.toggle("active", b === btn);
       }
     });

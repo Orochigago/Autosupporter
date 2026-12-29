@@ -152,19 +152,32 @@
         </div>
 
         <div id="arrange-popover" class="arrange-popover" role="dialog" aria-label="Opzioni auto-disponi" hidden>
-          <div class="arrange-title">Posizione sul piatto</div>
-          <div class="pill-bar" id="arrange-anchor-bar">
-            <button type="button" class="pill-btn active" data-anchor="center">Al centro</button>
-            <button type="button" class="pill-btn" data-anchor="side">Di lato</button>
-            <button type="button" class="pill-btn" data-anchor="corner">In un angolo</button>
+          <!-- Step 1: Zattera unica? -->
+          <div id="arrange-step1">
+            <div class="arrange-title">Zattera unica?</div>
+            <div class="pill-bar" id="arrange-unified-bar">
+              <button type="button" class="pill-btn active" data-unified="no">No</button>
+              <button type="button" class="pill-btn" data-unified="yes">Sì</button>
+            </div>
           </div>
-          <div class="arrange-title" style="margin-top: 10px;">Modalità zattera</div>
-          <div class="pill-bar" id="arrange-raft-bar">
-            <button type="button" class="pill-btn active" data-raft="individual" title="Ogni modello ha la sua zattera">Individuali</button>
-            <button type="button" class="pill-btn" data-raft="grid" title="Disposizione a griglia regolare, zattere individuali">Griglia quadrata</button>
-            <button type="button" class="pill-btn" data-raft="unified" title="Fonde tutti i modelli in un unico blocco con zattera condivisa">Unica (tutti)</button>
+
+          <!-- Step 2: Di quali oggetti? (only if unified=yes) -->
+          <div id="arrange-step2" hidden>
+            <div class="arrange-title">Di quali oggetti?</div>
+            <div id="unified-raft-list" class="unified-raft-list"></div>
+            <div id="arrange-error2" class="inline-error" role="alert" hidden></div>
           </div>
-          <div id="unified-raft-list" class="unified-raft-list" hidden></div>
+
+          <!-- Step 3: Quale tipo di zattera? -->
+          <div id="arrange-step3">
+            <div class="arrange-title" style="margin-top: 10px;">Quale tipo di zattera?</div>
+            <div class="pill-bar" id="arrange-raft-bar">
+              <button type="button" class="pill-btn active" data-raft="individual" title="Ogni modello ha la sua zattera">Individuali</button>
+              <button type="button" class="pill-btn" data-raft="grid" title="Disposizione a griglia regolare, zattere individuali">Griglia quadrata</button>
+              <button type="button" class="pill-btn" data-raft="unified" title="Fonde i modelli selezionati con zattera condivisa">Unica</button>
+            </div>
+          </div>
+
           <div id="arrange-error" class="inline-error" role="alert" hidden></div>
           <div class="arrange-actions">
             <button id="arrange-cancel-btn" type="button" class="btn-ghost">Annulla</button>
