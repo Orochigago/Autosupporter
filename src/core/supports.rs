@@ -1938,6 +1938,17 @@ pub fn compute_print_success_pct(
     (score.clamp(5.0, 99.0) * 10.0).round() / 10.0
 }
 
+/// Refreshes the mass-dependent tensile demand term of already-generated supports so cached
+/// models keep exact audit scores when the plate-wide mass drifts (cheap: no regeneration).
+pub fn refresh_tensile_safety_factor(supports: &mut GeneratedSupports, preset: &SupportPreset) {
+    // Same scoring formula as generate_supports' tail.
+    supports.counts.tensile_safety_factor = compute_tensile_safety_factor(
+        &supports.tips,
+        preset.tip_tensile_strength_mpa,
+        (preset.estimated_mass_g * 0.12).max(0.8),
+    );
+}
+
 /// Refreshes the print-success probability on `supports` using the active `k_macchina` calibration state.
 pub fn apply_calibration_to_success_score(supports: &mut GeneratedSupports, k_macchina: f64) {
     let calibrated = (k_macchina - 1.0).abs() > 0.01;

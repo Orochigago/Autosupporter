@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use autosupporter::api::{build_router, AppState};
 use autosupporter::core::db::DatabaseRegistry;
-use autosupporter::core::engine::TriangulationEngine;
-use autosupporter::core::plate::PlateStore;
+use autosupporter::core::engine::{EngineError, TriangulationEngine};
+use autosupporter::core::plate::{PlateError, PlateStore};
+use autosupporter::core::supports::{GeneratedSupports, RaftGeometry, SupportClassCounts};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
@@ -404,9 +405,9 @@ async fn arrange_supports_anchor_unified_raft_and_cancels_on_overflow() {
     let uni_json: serde_json::Value =
         serde_json::from_slice(&uni_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(!uni_json["plate"]["shared_raft_links"].as_array().unwrap().is_empty());
-    let saved_x0 = uni_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
 
-    // 3. Overflow check: scale first model up to 4.5x on Mars/Saturn -> must reject 422 & NOT mutate positions
+    // 3. Overflow without unified raft -> best-effort: the oversized model is parked
+    // outside the plate and flagged, the fitting one stays on it.
     let _ = app
         .clone()
         .oneshot(
@@ -419,15 +420,6 @@ async fn arrange_supports_anchor_unified_raft_and_cancels_on_overflow() {
         )
         .await
         .unwrap();
-    let before = app
-        .clone()
-        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let before_json: serde_json::Value =
-        serde_json::from_slice(&before.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let bx0 = before_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
-    let _ = saved_x0;
 
     let ov_res = app
         .clone()
@@ -441,14 +433,284 @@ async fn arrange_supports_anchor_unified_raft_and_cancels_on_overflow() {
         )
         .await
         .unwrap();
-    assert_eq!(ov_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ov_res.status(), StatusCode::OK, "best-effort arrange must not fail");
 
     let after = app
+        .clone()
         .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
         .await
         .unwrap();
     let after_json: serde_json::Value =
         serde_json::from_slice(&after.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let ax0 = after_json["plate"]["models"][0]["offset_x_mm"].as_f64().unwrap();
-    assert!((ax0 - bx0).abs() < 1e-6, "overflow arrange must cancel without moving models!");
+    let big = &after_json["plate"]["models"][0];
+    let small = &after_json["plate"]["models"][1];
+    assert_eq!(big["in_bounds"], false, "oversized model must be parked outside");
+    assert_eq!(small["in_bounds"], true, "the fitting model must stay on the plate");
+    assert_eq!(small["collides_other"], false);
+
+    // 4. Overflow WITH unified raft -> strict cancel without moving anything.
+    let (bx, by) = (
+        big["offset_x_mm"].as_f64().unwrap(),
+        big["offset_y_mm"].as_f64().unwrap(),
+    );
+    let uni_ov = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/arrange")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"anchor": "center", "unified_raft_model_ids": ids}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uni_ov.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let after2 = app
+        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let after2_json: serde_json::Value =
+        serde_json::from_slice(&after2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let big2 = &after2_json["plate"]["models"][0];
+    assert!(
+        (big2["offset_x_mm"].as_f64().unwrap() - bx).abs() < 1e-6
+            && (big2["offset_y_mm"].as_f64().unwrap() - by).abs() < 1e-6,
+        "overflow unified-raft arrange must cancel without moving models!"
+    );
+}
+
+#[tokio::test]
+async fn uploads_ten_models_all_present_with_consistent_stl() {
+    let app = test_app("batch10");
+    let stl = cube_ascii_stl(12.0).into_bytes();
+
+    for i in 0..10 {
+        let up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plate/models?name=m{i}.stl"))
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(stl.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK, "upload {i} must succeed");
+    }
+
+    let plate_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&plate_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let models = json["plate"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 10, "all 10 uploaded models must be on the plate");
+    let mut ids: Vec<&str> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 10, "model ids must be unique");
+
+    // Every served STL must be a complete binary STL (no torn/partial reads).
+    for m in models {
+        let id = m["id"].as_str().unwrap();
+        let stl_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/plate/models/{id}/stl"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stl_res.status(), StatusCode::OK, "stl of {id} must be served");
+        let bytes = stl_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.len() >= 84, "stl of {id} is too short");
+        let ntri = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        assert!(ntri > 0, "stl of {id} has no triangles");
+        assert_eq!(
+            bytes.len(),
+            84 + 50 * ntri,
+            "stl of {id} is truncated or inconsistent"
+        );
+    }
+}
+
+#[test]
+fn failed_add_model_leaves_no_partial_state() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let db = DatabaseRegistry::load_from_dir(root.join("data")).expect("DB load");
+    let engine = TriangulationEngine::new(db);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "autosupporter_api_test_rollback_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut store = PlateStore::load(&tmp_dir).expect("plate store init");
+    // With an unknown printer the post-push recompute fails, exercising the rollback.
+    store.state.settings.printer_id = "nonexistent_printer".to_string();
+
+    let stl = cube_ascii_stl(10.0).into_bytes();
+    let err = store
+        .add_model("a.stl".to_string(), &stl, &engine)
+        .expect_err("add with unknown printer must fail");
+    assert!(
+        matches!(err, PlateError::Engine(EngineError::UnknownPrinter(_))),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        store.state.models.is_empty(),
+        "a failed add must not leave a zombie model behind"
+    );
+    assert_eq!(store.state.next_seq, 1, "model id sequence must be rolled back");
+    assert!(
+        !store.raw_stl_path("model_1.stl").exists(),
+        "raw STL of the rolled-back model must be removed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn invalid_upload_is_rejected_and_leaves_plate_unchanged() {
+    let app = test_app("upload_garbage");
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/models?name=broken.stl")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from("not an stl at all".as_bytes().to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let plate_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/plate").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&plate_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json["plate"]["models"].as_array().unwrap().len(), 0);
+
+    // A good upload after the failure gets a clean id and lands on the plate.
+    let up = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/models?name=ok.stl")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(cube_ascii_stl(10.0).into_bytes()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+    let j: serde_json::Value =
+        serde_json::from_slice(&up.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let models = j["plate"]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"].as_str().unwrap(), "model_1");
+}
+
+/// Supports whose raft protrudes far to one side make the footprint bounds asymmetric
+/// around the model origin; auto_arrange must place by footprint center, not origin.
+fn stub_supports(raft_min_x: f64, raft_max_x: f64) -> GeneratedSupports {
+    GeneratedSupports {
+        z_lift_mm: 0.5,
+        body_clearance_mm: 0.65,
+        neck_constriction_ratio: 0.65,
+        raft: RaftGeometry {
+            min_x: raft_min_x,
+            max_x: raft_max_x,
+            min_y: -20.0,
+            max_y: 20.0,
+            thickness_mm: 0.5,
+            bevel_deg: 45.0,
+            margin_mm: 1.0,
+            feet: Vec::new(),
+            links: Vec::new(),
+        },
+        tips: Vec::new(),
+        trunks: Vec::new(),
+        branches: Vec::new(),
+        bracing: Vec::new(),
+        counts: SupportClassCounts::default(),
+        pillars: Vec::new(),
+        islands: Vec::new(),
+    }
+}
+
+#[test]
+fn auto_arrange_places_asymmetric_footprints_without_collisions() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let db = DatabaseRegistry::load_from_dir(root.join("data")).expect("DB load");
+    let engine = TriangulationEngine::new(db);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "autosupporter_api_test_asym_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut store = PlateStore::load(&tmp_dir).expect("plate store init");
+
+    let stl = cube_ascii_stl(10.0).into_bytes();
+    store.add_model("a.stl".to_string(), &stl, &engine).unwrap();
+    store.add_model("b.stl".to_string(), &stl, &engine).unwrap();
+
+    store.state.models[0].supports = Some(stub_supports(-5.0, 55.0));
+    store.state.models[1].supports = Some(stub_supports(-55.0, 5.0));
+
+    // duplicate_model re-runs auto_arrange without regenerating supports.
+    store.duplicate_model("model_2", &engine).unwrap();
+
+    for m in &store.state.models {
+        assert!(m.in_bounds, "{} must sit on the plate", m.name);
+        assert!(!m.collides_other, "{} must not collide with its neighbours", m.name);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn recompute_is_incremental_and_leaves_unchanged_models_untouched() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let db = DatabaseRegistry::load_from_dir(root.join("data")).expect("DB load");
+    let engine = TriangulationEngine::new(db);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "autosupporter_api_test_incr_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut store = PlateStore::load(&tmp_dir).expect("plate store init");
+
+    let stl = cube_ascii_stl(10.0).into_bytes();
+    store.add_model("a.stl".to_string(), &stl, &engine).unwrap();
+    store.add_model("b.stl".to_string(), &stl, &engine).unwrap();
+
+    // Stub A's computed supports: an incremental recompute must leave them alone.
+    store.state.models[0].supports = Some(stub_supports(-5.0, 55.0));
+    store.add_model("c.stl".to_string(), &stl, &engine).unwrap();
+
+    let a = &store.state.models[0];
+    let kept = a.supports.as_ref().expect("A's cached supports must survive the add");
+    assert_eq!(
+        kept.raft.max_x, 55.0,
+        "adding a model must not recompute untouched models"
+    );
+    assert!(
+        store.state.models[2].compute_key.is_some(),
+        "the new model must still be computed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

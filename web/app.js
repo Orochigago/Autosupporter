@@ -347,9 +347,62 @@ function selectModel(id) {
   updateSelectionVisuals();
 }
 
+// Single-flight 3D sync: at most one syncModels3D runs at a time and it always
+// renders the newest snapshot ("latest wins"). Overlapping renders can no longer
+// interleave their clear/rebuild cycles and drop or duplicate model groups.
+const syncQueue = { running: false, pending: null };
+
+function requestSync(models) {
+  syncQueue.pending = models;
+  if (!syncQueue.running) drainSyncQueue();
+}
+
+async function drainSyncQueue() {
+  syncQueue.running = true;
+  try {
+    while (syncQueue.pending) {
+      const models = syncQueue.pending;
+      syncQueue.pending = null;
+      await syncModels3D(models);
+    }
+  } finally {
+    syncQueue.running = false;
+  }
+}
+
+const geometryCache = new Map(); // `id|stlKey` -> parsed BufferGeometry
+
+// The served lifted STL is fully baked from these transforms, so they identify its content.
+function modelStlKey(m) {
+  return [m.rx_deg, m.ry_deg, m.rz_deg ?? 0, m.scale ?? 1, m.mirror_x ? 1 : 0, m.z_lift_mm ?? 0].join("_");
+}
+
+// Everything the 3D group renders except the group position (supports, islands, footprints).
+function modelViewKey(m) {
+  return JSON.stringify([
+    m.supports ?? null,
+    m.islands ?? [],
+    m.in_bounds,
+    m.collides_other,
+    m.footprint_width_mm ?? 0,
+    m.footprint_depth_mm ?? 0,
+  ]);
+}
+
+async function getOrLoadGeometry(m, stlKey) {
+  const key = `${m.id}|${stlKey}`;
+  const cached = geometryCache.get(key);
+  if (cached) return cached;
+  const geo = await stlLoader.loadAsync(
+    `/api/plate/models/${encodeURIComponent(m.id)}/stl?v=${stlKey}`,
+  );
+  geo.computeVertexNormals();
+  geo.rotateX(-Math.PI / 2);
+  geometryCache.set(key, geo);
+  return geo;
+}
+
 async function syncModels3D(models) {
-  modelsGroup.clear();
-  state.modelGroups.clear();
   els.emptyHint.hidden = models.length > 0;
 
   if (state.selectedId && !models.some((m) => m.id === state.selectedId)) {
@@ -358,13 +411,24 @@ async function syncModels3D(models) {
     state.selectedId = models[0].id;
   }
 
+  // Differential sync: unchanged models keep their group (position update only),
+  // changed ones are rebuilt from cached geometry, removed ones are dropped.
+  const seen = new Set();
   for (const m of models) {
+    const stlKey = modelStlKey(m);
+    const viewKey = modelViewKey(m);
+    seen.add(m.id);
+    const entry = state.modelGroups.get(m.id);
+    if (entry && entry.stlKey === stlKey && entry.viewKey === viewKey) {
+      entry.group.position.set(m.offset_x_mm, 0, -m.offset_y_mm);
+      continue;
+    }
+    if (entry) {
+      modelsGroup.remove(entry.group);
+      state.modelGroups.delete(m.id);
+    }
     try {
-      const geo = await stlLoader.loadAsync(
-        `/api/plate/models/${encodeURIComponent(m.id)}/stl?v=${Date.now()}`,
-      );
-      geo.computeVertexNormals();
-      geo.rotateX(-Math.PI / 2);
+      const geo = await getOrLoadGeometry(m, stlKey);
 
       const group = new THREE.Group();
       group.position.set(m.offset_x_mm, 0, -m.offset_y_mm);
@@ -506,9 +570,15 @@ async function syncModels3D(models) {
       );
 
       modelsGroup.add(group);
-      state.modelGroups.set(m.id, { group, partMesh });
+      state.modelGroups.set(m.id, { group, partMesh, stlKey, viewKey });
     } catch (err) {
       showError(`Errore caricamento 3D (${m.name}): ${err.message}`);
+    }
+  }
+  for (const [id, entry] of [...state.modelGroups.entries()]) {
+    if (!seen.has(id)) {
+      modelsGroup.remove(entry.group);
+      state.modelGroups.delete(id);
     }
   }
   updateSelectionVisuals();
@@ -791,7 +861,7 @@ function renderPlate(resp, reloadMeshes = true) {
 
   renderSharedRaftLinks(resp.plate);
   if (reloadMeshes) {
-    syncModels3D(models);
+    requestSync(models);
   } else {
     for (const m of models) {
       const entry = state.modelGroups.get(m.id);
@@ -900,9 +970,16 @@ async function saveUserResinPreset() {
 
 async function uploadFiles(files) {
   showError("");
+  const total = files.length;
+  let index = 0;
   for (const file of files) {
+    index += 1;
     const mb = (file.size / (1024 * 1024)).toFixed(1);
-    showStatus(`Caricamento ${file.name} (${mb} MB)...`);
+    showStatus(
+      total > 1
+        ? `Caricamento ${index}/${total}: ${file.name} (${mb} MB)...`
+        : `Caricamento ${file.name} (${mb} MB)...`,
+    );
     try {
       const resp = await apiJson(`/api/plate/models?name=${encodeURIComponent(file.name)}`, {
         method: "POST",
@@ -1022,10 +1099,13 @@ async function arrangePlate() {
     });
     setArrangeOpen(false);
     renderPlate(resp, true);
+    const outside = resp.plate.models.filter((m) => !m.in_bounds).length;
     showStatus(
       unifiedIds
         ? `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`
-        : "Auto-disponi completato senza collisioni.",
+        : outside > 0
+          ? `Auto-disponi completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
+          : "Auto-disponi completato senza collisioni.",
     );
   } catch (err) {
     els.arrangeError.textContent = err.message;
@@ -1163,6 +1243,7 @@ async function init() {
     showError("");
     els.autoSupportBtn.disabled = true;
     els.autoSupportBtn.textContent = "Audit layer...";
+    els.exportBtn.disabled = els.satelliteBtn.disabled = true;
     showStatus("Generazione supporti e auto-audit layer-by-layer...");
     try {
       const resp = await apiJson("/api/plate/auto-support", { method: "POST" });
@@ -1174,6 +1255,7 @@ async function init() {
     } finally {
       els.autoSupportBtn.disabled = false;
       els.autoSupportBtn.textContent = "Auto-supporta e Audit";
+      els.exportBtn.disabled = els.satelliteBtn.disabled = false;
     }
   });
   els.applyAdvBtn.addEventListener("click", saveSettings);

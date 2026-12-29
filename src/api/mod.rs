@@ -301,26 +301,37 @@ async fn save_resin_preset(
 }
 
 async fn get_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
-    let eng = state
-        .engine
-        .read()
-        .map_err(|_| lock_err("engine lock poisoned"))?;
-    let mut store = state
-        .plate
-        .lock()
-        .map_err(|_| lock_err("plate state lock poisoned"))?;
-    store.refresh_capacity_and_collisions(&eng);
-    if !store.state.models.is_empty()
-        && store
-            .state
-            .last_triangulation
-            .as_ref()
-            .is_some_and(|t| t.peel_thermal.total_lift_distance_mm <= 0.0)
-    {
-        let _ = store.recompute_global_triangulation_if_stale(&eng);
-    }
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store.refresh_capacity_and_collisions(&eng);
+        if !store.state.models.is_empty()
+            && store
+                .state
+                .last_triangulation
+                .as_ref()
+                .is_some_and(|t| t.peel_thermal.total_lift_distance_mm <= 0.0)
+        {
+            let _ = store.recompute_global_triangulation_if_stale(&eng);
+        }
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("plate fetch task failed: {e}"),
+        details: None,
+    })??;
+
     Ok(Json(PlateResponse {
-        plate: store.state.clone(),
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }
@@ -475,19 +486,30 @@ async fn arrange_plate(
             details: None,
         })?
     };
-    let eng = state
-        .engine
-        .read()
-        .map_err(|_| lock_err("engine lock poisoned"))?;
-    let mut store = state
-        .plate
-        .lock()
-        .map_err(|_| lock_err("plate state lock poisoned"))?;
-    store
-        .arrange_plate_with_options(req.anchor, req.unified_raft_model_ids, &eng)
-        .map_err(map_plate_err)?;
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store
+            .arrange_plate_with_options(req.anchor, req.unified_raft_model_ids, &eng)
+            .map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("arrange task failed: {e}"),
+        details: None,
+    })??;
+
     Ok(Json(PlateResponse {
-        plate: store.state.clone(),
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }
@@ -559,17 +581,28 @@ async fn delete_plate_model(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PlateResponse>, ApiError> {
-    let eng = state
-        .engine
-        .read()
-        .map_err(|_| lock_err("engine lock poisoned"))?;
-    let mut store = state
-        .plate
-        .lock()
-        .map_err(|_| lock_err("plate state lock poisoned"))?;
-    store.remove_model(&id, &eng).map_err(map_plate_err)?;
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store.remove_model(&id, &eng).map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("delete task failed: {e}"),
+        details: None,
+    })??;
+
     Ok(Json(PlateResponse {
-        plate: store.state.clone(),
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }

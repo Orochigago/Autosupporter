@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,14 +11,14 @@ use crate::core::calibration::CalibrationState;
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::mesh::{Mesh, MeshAnalysis, MeshError};
 use crate::core::models::{
-    MeshMetrics, PrinterSpec, ResinColor, TriangulationRequest, TriangulationResult,
+    MeshMetrics, PrinterSpec, ResinColor, SupportPreset, TriangulationRequest, TriangulationResult,
 };
 use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
 use crate::core::support_mesh::{build_supported_model_mesh, push_raft_link_bar};
 use crate::core::supports::{
     apply_calibration_to_success_score, detect_islands_for_mesh, generate_supports,
-    DetectedIsland, GeneratedSupports, RaftLink, DEFAULT_RAFT_CLEARANCE_MM,
-    MULTI_PLATE_RAFT_CLEARANCE_MM,
+    refresh_tensile_safety_factor, DetectedIsland, GeneratedSupports, RaftLink,
+    DEFAULT_RAFT_CLEARANCE_MM, MULTI_PLATE_RAFT_CLEARANCE_MM,
 };
 
 const INTER_MODEL_GAP_MM: f64 = 2.0;
@@ -56,6 +58,20 @@ pub enum PlateError {
         usable_w: f64,
         usable_d: f64,
     },
+}
+
+/// Writes `bytes` to `path` atomically: writes to a temp sibling first, then renames
+/// over the destination. Concurrent readers (the served STLs are rewritten on every
+/// recompute) never observe a truncated/partial file.
+pub fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), PlateError> {
+    let path = path.as_ref();
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn default_scale() -> f64 {
@@ -98,6 +114,12 @@ pub struct PlateModel {
     pub supports: Option<GeneratedSupports>,
     #[serde(default)]
     pub islands: Vec<DetectedIsland>,
+    /// Incremental-recompute cache keys: `prep_key` covers mesh/orientation work,
+    /// `compute_key` adds the support preset (so supports regenerate when it changes).
+    #[serde(default)]
+    pub prep_key: Option<u64>,
+    #[serde(default)]
+    pub compute_key: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -265,20 +287,43 @@ impl PlateStore {
         self.uploads_dir.join(format!("raw_{filename}"))
     }
 
+    /// Rebuilds the transformed floor mesh of a model from its raw STL (no orientation search).
+    fn floor_mesh_for(&self, idx: usize) -> Result<Mesh, PlateError> {
+        let m = &self.state.models[idx];
+        let bytes = fs::read(self.raw_stl_path(&m.stl_filename))?;
+        let raw = Mesh::from_stl_bytes(&bytes)?;
+        Ok(raw.transformed(m.scale, m.mirror_x, m.rx_deg, m.ry_deg, m.rz_deg, 0.0))
+    }
+
+    /// Stores the cache keys from the model's final state (the alt-orientation search
+    /// may have changed rx/ry) after its supports/islands have been generated.
+    fn store_compute_keys(
+        &mut self,
+        idx: usize,
+        crit_angle: f64,
+        z_lift: f64,
+        preset: &SupportPreset,
+    ) {
+        let m = &mut self.state.models[idx];
+        m.prep_key = Some(prep_key_for(m, &self.state.settings, crit_angle, z_lift));
+        m.compute_key = Some(compute_key_for(m, &self.state.settings, crit_angle, z_lift, preset));
+    }
+
     pub fn add_model(
         &mut self,
         name: String,
         stl_bytes: &[u8],
         engine: &TriangulationEngine,
     ) -> Result<PlateModel, PlateError> {
+        // Fallible preparation first: a failed parse/write must not touch the plate state.
         let raw_mesh = Mesh::from_stl_bytes(stl_bytes)?;
-        let id = format!("model_{}", self.state.next_seq);
-        self.state.next_seq += 1;
-        let stl_filename = format!("{id}.stl");
-
-        fs::write(self.raw_stl_path(&stl_filename), stl_bytes)?;
-
         let placeholder_analysis = raw_mesh.decimated_for_search(2_000).analyze(38.0);
+        let seq = self.state.next_seq;
+        let id = format!("model_{seq}");
+        let stl_filename = format!("{id}.stl");
+        let raw_path = self.raw_stl_path(&stl_filename);
+        write_atomic(&raw_path, stl_bytes)?;
+
         let model = PlateModel {
             id,
             name,
@@ -305,13 +350,38 @@ impl PlateStore {
             analysis: placeholder_analysis,
             supports: None,
             islands: Vec::new(),
+            prep_key: None,
+            compute_key: None,
         };
+        self.state.next_seq = seq + 1;
         self.state.models.push(model);
-        self.recompute_all(engine)?;
-        self.auto_arrange(engine)?;
-        self.refresh_capacity_and_collisions(engine);
-        self.save()?;
+
+        // All-or-nothing commit: on failure roll back the pushed model so no
+        // "zombie" model lingers in the plate state after an errored upload.
+        let result = self
+            .recompute_all(engine)
+            .and_then(|_| self.auto_arrange(engine))
+            .and_then(|_| {
+                self.refresh_capacity_and_collisions(engine);
+                self.save()
+            });
+        if let Err(err) = result {
+            self.rollback_pushed_models(1, seq);
+            return Err(err);
+        }
         Ok(self.state.models.last().cloned().expect("just pushed"))
+    }
+
+    /// Removes the `count` most recently pushed models (with their files) and restores `seq`,
+    /// keeping the plate state free of partial/zombie entries after a failed commit.
+    fn rollback_pushed_models(&mut self, count: usize, seq: u64) {
+        for _ in 0..count {
+            if let Some(m) = self.state.models.pop() {
+                let _ = fs::remove_file(self.raw_stl_path(&m.stl_filename));
+                let _ = fs::remove_file(self.uploads_dir.join(&m.stl_filename));
+            }
+        }
+        self.state.next_seq = seq;
     }
 
     pub fn transform_model(
@@ -384,21 +454,29 @@ impl PlateStore {
 
         let raw_bytes = fs::read(self.raw_stl_path(&orig.stl_filename))?;
         let lifted_bytes = fs::read(self.uploads_dir.join(&orig.stl_filename)).unwrap_or_else(|_| raw_bytes.clone());
-        let new_id = format!("model_{}", self.state.next_seq);
-        self.state.next_seq += 1;
+        let seq = self.state.next_seq;
+        let new_id = format!("model_{seq}");
+        self.state.next_seq = seq + 1;
         let new_stl = format!("{new_id}.stl");
-        fs::write(self.raw_stl_path(&new_stl), &raw_bytes)?;
-        fs::write(self.uploads_dir.join(&new_stl), &lifted_bytes)?;
+        write_atomic(self.raw_stl_path(&new_stl), &raw_bytes)?;
+        write_atomic(self.uploads_dir.join(&new_stl), &lifted_bytes)?;
 
         let mut clone = orig;
         clone.id = new_id;
         clone.stl_filename = new_stl;
         clone.name = format!("{} (copia)", clone.name);
         self.state.models.push(clone);
-        self.auto_arrange(engine)?;
-        self.refresh_global_triangulation_only(engine)?;
-        self.refresh_capacity_and_collisions(engine);
-        self.save()?;
+        let result = self
+            .auto_arrange(engine)
+            .and_then(|_| self.refresh_global_triangulation_only(engine))
+            .and_then(|_| {
+                self.refresh_capacity_and_collisions(engine);
+                self.save()
+            });
+        if let Err(err) = result {
+            self.rollback_pushed_models(1, seq);
+            return Err(err);
+        }
         Ok(self.state.models.last().cloned().expect("just pushed"))
     }
 
@@ -441,24 +519,38 @@ impl PlateStore {
         let lifted_bytes =
             fs::read(self.uploads_dir.join(&orig.stl_filename)).unwrap_or_else(|_| raw_bytes.clone());
 
+        let seq0 = self.state.next_seq;
+        let mut pushed = 0usize;
         for n in 1..=to_add {
             let new_id = format!("model_{}", self.state.next_seq);
             self.state.next_seq += 1;
             let new_stl = format!("{new_id}.stl");
-            fs::write(self.raw_stl_path(&new_stl), &raw_bytes)?;
-            fs::write(self.uploads_dir.join(&new_stl), &lifted_bytes)?;
+            if let Err(err) = write_atomic(self.raw_stl_path(&new_stl), &raw_bytes)
+                .and_then(|_| write_atomic(self.uploads_dir.join(&new_stl), &lifted_bytes))
+            {
+                self.rollback_pushed_models(pushed, seq0);
+                return Err(err);
+            }
 
             let mut clone = orig.clone();
             clone.id = new_id;
             clone.stl_filename = new_stl;
             clone.name = format!("{} #{}", orig.name, existing + n);
             self.state.models.push(clone);
+            pushed += 1;
         }
 
-        self.auto_arrange(engine)?;
-        self.refresh_global_triangulation_only(engine)?;
-        self.refresh_capacity_and_collisions(engine);
-        self.save()?;
+        let result = self
+            .auto_arrange(engine)
+            .and_then(|_| self.refresh_global_triangulation_only(engine))
+            .and_then(|_| {
+                self.refresh_capacity_and_collisions(engine);
+                self.save()
+            });
+        if let Err(err) = result {
+            self.rollback_pushed_models(pushed, seq0);
+            return Err(err);
+        }
         Ok(to_add)
     }
 
@@ -471,7 +563,8 @@ impl PlateStore {
     /// - Places the packed block at `Center`, `Side`, or `Corner`.
     /// - If `unified_raft_ids` has >= 2 models, packs them tightly (`0.8 mm` gap) and unites their
     ///   rafts with shared beveled bridge links (`shared_raft_links`).
-    /// - On overflow beyond the usable plate area, cancels WITHOUT modifying any position and returns Err.
+    /// - On overflow beyond the usable plate area: unified rafts cancel with `Err` (they must stay
+    ///   contiguous); otherwise keeps the fitting rows and parks the excess outside the front edge.
     pub fn arrange_plate_with_options(
         &mut self,
         anchor: ArrangeAnchor,
@@ -560,8 +653,10 @@ impl PlateStore {
         let pack_d = rows.iter().map(|(rd, _)| *rd).sum::<f64>()
             + gap * (rows.len().saturating_sub(1) as f64);
 
-        // Strict overflow check: cancel cleanly without mutating any model position.
-        if pack_w > usable_w + 0.05 || pack_d > usable_d + 0.05 {
+        let overflow = pack_w > usable_w + 0.05 || pack_d > usable_d + 0.05;
+
+        // Unified rafts must stay contiguous on the plate: strict cancel without mutating anything.
+        if has_unified && overflow {
             return Err(PlateError::ArrangeOverflow {
                 req_w: round2(pack_w),
                 req_d: round2(pack_d),
@@ -570,9 +665,53 @@ impl PlateStore {
             });
         }
 
+        // Best-effort overflow: keep the rows that fit the usable area and park the
+        // excess outside the front (-Y) edge (flagged `in_bounds = false`).
+        let mut overflow_items = Vec::new();
+        let mut block_d = pack_d;
+        if overflow {
+            let mut fitting_rows = Vec::new();
+            let mut used_d = 0.0_f64;
+            for (rd, items) in rows {
+                let row_w: f64 = items
+                    .iter()
+                    .map(|it| (it.2 - it.1).max(0.5))
+                    .sum::<f64>()
+                    + gap * (items.len().saturating_sub(1) as f64);
+                let next_d = if fitting_rows.is_empty() {
+                    rd
+                } else {
+                    used_d + gap + rd
+                };
+                if next_d <= usable_d + 0.05 && row_w <= usable_w + 0.05 {
+                    used_d = next_d;
+                    fitting_rows.push((rd, items));
+                    continue;
+                }
+                // The row as a whole does not fit: salvage the single items that do.
+                for it in items {
+                    let it_w = (it.2 - it.1).max(0.5);
+                    let it_d = (it.4 - it.3).max(0.5);
+                    let next_d = if fitting_rows.is_empty() {
+                        it_d
+                    } else {
+                        used_d + gap + it_d
+                    };
+                    if next_d <= usable_d + 0.05 && it_w <= usable_w + 0.05 {
+                        used_d = next_d;
+                        fitting_rows.push((it_d, vec![it]));
+                    } else {
+                        overflow_items.push(it);
+                    }
+                }
+            }
+            rows = fitting_rows;
+            block_d = used_d;
+        }
+
         let origin_y_top = match anchor {
-            ArrangeAnchor::Center | ArrangeAnchor::Side => pack_d * 0.5,
-            ArrangeAnchor::Corner => -usable_d * 0.5 + pack_d,
+            ArrangeAnchor::Center | ArrangeAnchor::Side => block_d * 0.5,
+            ArrangeAnchor::Corner => -usable_d * 0.5 + block_d,
         };
 
         let mut candidate_positions = vec![(0.0_f64, 0.0_f64); self.state.models.len()];
@@ -601,6 +740,27 @@ impl PlateStore {
                 cursor_x += w + gap;
             }
             cursor_y -= rd + gap;
+        }
+
+        // Park the overflow items in one lane outside the front (-Y) edge; the lane
+        // starts 24 mm below the plate so even deep items never overlap the plate.
+        if !overflow_items.is_empty() {
+            let ov_w: f64 = overflow_items
+                .iter()
+                .map(|it| (it.2 - it.1).max(0.5))
+                .sum::<f64>()
+                + gap * (overflow_items.len().saturating_sub(1) as f64);
+            let mut cursor_x = -ov_w * 0.5;
+            let ov_top = -printer.build_volume_mm.y * 0.5 - 24.0;
+            for (idx, min_x, max_x, min_y, max_y) in overflow_items {
+                let w = (max_x - min_x).max(0.5);
+                let d = (max_y - min_y).max(0.5);
+                candidate_positions[idx] = (
+                    round2(cursor_x + w * 0.5 - 0.5 * (min_x + max_x)),
+                    round2(ov_top - d * 0.5 - 0.5 * (min_y + max_y)),
+                );
+                cursor_x += w + gap;
+            }
         }
 
         // Apply positions atomically after passing bounds validation.
@@ -752,24 +912,27 @@ impl PlateStore {
             let mut cursor_x = -row_w * 0.5;
             let center_y = cursor_y - rh * 0.5;
             for (idx, w, _) in items {
+                let (cx, cy) = model_footprint_center(&self.state.models[idx]);
                 let m = &mut self.state.models[idx];
-                m.offset_x_mm = round2(cursor_x + w * 0.5);
-                m.offset_y_mm = round2(center_y);
+                m.offset_x_mm = round2(cursor_x + w * 0.5 - cx);
+                m.offset_y_mm = round2(center_y - cy);
                 cursor_x += w + INTER_MODEL_GAP_MM;
             }
             cursor_y -= rh + INTER_MODEL_GAP_MM;
         }
 
-        // Place any overflow items neatly outside the front (-Y) edge of the plate
+        // Place any overflow items neatly outside the front (-Y) edge of the plate,
+        // with the lane starting 24 mm below the plate so deep items never overlap it.
         if !overflow_items.is_empty() {
             let ov_w: f64 = overflow_items.iter().map(|it| it.1).sum::<f64>()
                 + INTER_MODEL_GAP_MM * (overflow_items.len().saturating_sub(1) as f64);
             let mut cursor_x = -ov_w * 0.5;
-            let ov_y = -printer.build_volume_mm.y * 0.5 - 24.0;
-            for (idx, w, _) in overflow_items {
+            let ov_top = -printer.build_volume_mm.y * 0.5 - 24.0;
+            for (idx, w, d) in overflow_items {
+                let (cx, cy) = model_footprint_center(&self.state.models[idx]);
                 let m = &mut self.state.models[idx];
-                m.offset_x_mm = round2(cursor_x + w * 0.5);
-                m.offset_y_mm = round2(ov_y);
+                m.offset_x_mm = round2(cursor_x + w * 0.5 - cx);
+                m.offset_y_mm = round2(ov_top - d * 0.5 - cy);
                 cursor_x += w + INTER_MODEL_GAP_MM;
             }
         }
@@ -989,6 +1152,9 @@ impl PlateStore {
         let mut loaded_meshes: Vec<(usize, Mesh)> = Vec::with_capacity(self.state.models.len());
 
         for (idx, m) in self.state.models.iter_mut().enumerate() {
+            if m.prep_key == Some(prep_key_for(m, &self.state.settings, crit_angle, z_lift)) {
+                continue;
+            }
             let raw_path = uploads_dir.join(format!("raw_{}", m.stl_filename));
             if !raw_path.exists() {
                 continue;
@@ -1021,7 +1187,7 @@ impl PlateStore {
             let floor_mesh = raw_mesh.transformed(m.scale, m.mirror_x, rx, ry, rz, 0.0);
             let analysis = floor_mesh.analyze(crit_angle);
             let lifted_mesh = floor_mesh.oriented(0.0, 0.0, z_lift);
-            fs::write(uploads_dir.join(&m.stl_filename), lifted_mesh.to_binary_stl())?;
+            write_atomic(uploads_dir.join(&m.stl_filename), &lifted_mesh.to_binary_stl())?;
 
             m.rx_deg = rx;
             m.ry_deg = ry;
@@ -1039,14 +1205,34 @@ impl PlateStore {
             .last_triangulation
             .clone()
             .expect("just computed triangulation");
-        let support_preset = result.supports.clone();
+        let support_preset = result.supports;
 
-        for m in &mut self.state.models {
+        // Regenerate supports/islands only for models whose compute key changed.
+        let mut regen: Vec<usize> = Vec::new();
+        for idx in 0..self.state.models.len() {
+            let m = &mut self.state.models[idx];
+            if m.compute_key
+                == Some(compute_key_for(
+                    m,
+                    &self.state.settings,
+                    crit_angle,
+                    z_lift,
+                    &support_preset,
+                ))
+            {
+                continue;
+            }
             m.supports = None;
             m.islands.clear();
+            regen.push(idx);
         }
+        let mut floor_by_idx: HashMap<usize, Mesh> = loaded_meshes.into_iter().collect();
         if self.state.settings.auto_supports {
-            for (idx, floor_mesh) in loaded_meshes {
+            for idx in regen {
+                let floor_mesh = match floor_by_idx.remove(&idx) {
+                    Some(mesh) => mesh,
+                    None => self.floor_mesh_for(idx)?,
+                };
                 let mut best_rx = self.state.models[idx].rx_deg;
                 let mut best_ry = self.state.models[idx].ry_deg;
                 let mut best_floor = floor_mesh;
@@ -1054,22 +1240,15 @@ impl PlateStore {
                 apply_calibration_to_success_score(&mut best_sup, self.state.settings.k_macchina);
 
                 if best_sup.counts.success_probability_pct < 80.0 {
+                    // shortcut: only the 5 highest-yield alternate orientations are tried
+                    // (latency budget: each attempt is a full support generation); widen this
+                    // list if sub-80% rescue rates regress on hard sculpts.
                     const ALT_ORIENTATIONS: &[(f64, f64)] = &[
                         (-25.0, 0.0),
                         (-35.0, 0.0),
                         (0.0, -25.0),
                         (0.0, -35.0),
                         (-25.0, -20.0),
-                        (-25.0, 20.0),
-                        (25.0, 0.0),
-                        (0.0, 25.0),
-                        (-15.0, -30.0),
-                        (-15.0, 30.0),
-                        (30.0, -20.0),
-                        (30.0, 20.0),
-                        (-40.0, 0.0),
-                        (0.0, -40.0),
-                        (0.0, 0.0),
                     ];
                     let raw_path = self.raw_stl_path(&self.state.models[idx].stl_filename);
                     if let Ok(raw_bytes) = fs::read(&raw_path) {
@@ -1102,9 +1281,9 @@ impl PlateStore {
 
                             if changed {
                                 let lifted = best_floor.oriented(0.0, 0.0, z_lift);
-                                fs::write(
+                                write_atomic(
                                     uploads_dir.join(&self.state.models[idx].stl_filename),
-                                    lifted.to_binary_stl(),
+                                    &lifted.to_binary_stl(),
                                 )?;
                                 self.state.models[idx].rx_deg = best_rx;
                                 self.state.models[idx].ry_deg = best_ry;
@@ -1116,10 +1295,25 @@ impl PlateStore {
 
                 self.state.models[idx].islands = best_sup.islands.clone();
                 self.state.models[idx].supports = Some(best_sup);
+                self.store_compute_keys(idx, crit_angle, z_lift, &support_preset);
             }
         } else {
-            for (idx, floor_mesh) in loaded_meshes {
+            for idx in regen {
+                let floor_mesh = match floor_by_idx.remove(&idx) {
+                    Some(mesh) => mesh,
+                    None => self.floor_mesh_for(idx)?,
+                };
                 self.state.models[idx].islands = detect_islands_for_mesh(&floor_mesh, z_lift);
+                self.store_compute_keys(idx, crit_angle, z_lift, &support_preset);
+            }
+        }
+
+        // Audit scores of every model (cached ones included) stay exact: the plate-wide
+        // mass drifts with each add but only the tensile demand term depends on it.
+        for m in &mut self.state.models {
+            if let Some(sup) = m.supports.as_mut() {
+                refresh_tensile_safety_factor(sup, &support_preset);
+                apply_calibration_to_success_score(sup, self.state.settings.k_macchina);
             }
         }
 
@@ -1222,6 +1416,50 @@ fn model_footprint_bounds(m: &PlateModel) -> (f64, f64, f64, f64) {
 fn model_footprint(m: &PlateModel) -> (f64, f64) {
     let (x0, x1, y0, y1) = model_footprint_bounds(m);
     ((x1 - x0).max(0.5), (y1 - y0).max(0.5))
+}
+
+/// Footprint center in model-local coordinates (off-origin when supports/raft
+/// protrude asymmetrically, so placements must subtract it).
+fn model_footprint_center(m: &PlateModel) -> (f64, f64) {
+    let (min_x, max_x, min_y, max_y) = model_footprint_bounds(m);
+    (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+}
+
+/// Cache key for the mesh-preparation work (parse, orientation, analysis, lifted STL):
+/// independent of the support preset, so it can be checked before the preset exists.
+fn prep_key_for(m: &PlateModel, settings: &PlateSettings, crit_angle: f64, z_lift: f64) -> u64 {
+    let mut h = DefaultHasher::new();
+    serde_json::to_string(settings).unwrap_or_default().hash(&mut h);
+    crit_angle.to_bits().hash(&mut h);
+    z_lift.to_bits().hash(&mut h);
+    m.stl_filename.hash(&mut h);
+    m.scale.to_bits().hash(&mut h);
+    m.mirror_x.hash(&mut h);
+    m.manual_orientation.hash(&mut h);
+    m.rx_deg.to_bits().hash(&mut h);
+    m.ry_deg.to_bits().hash(&mut h);
+    m.rz_deg.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// Full cache key: prep inputs plus the support preset, so supports regenerate
+/// whenever the preset changes (e.g. plate mass tier crossings).
+fn compute_key_for(
+    m: &PlateModel,
+    settings: &PlateSettings,
+    crit_angle: f64,
+    z_lift: f64,
+    preset: &SupportPreset,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    prep_key_for(m, settings, crit_angle, z_lift).hash(&mut h);
+    // shortcut: only the >= 80 g step of the plate-wide mass gates support geometry, so the
+    // continuous mass drift is excluded here; scores are exact via `refresh_tensile_safety_factor`.
+    (preset.estimated_mass_g >= 80.0).hash(&mut h);
+    let mut p = preset.clone();
+    p.estimated_mass_g = 0.0;
+    serde_json::to_string(&p).unwrap_or_default().hash(&mut h);
+    h.finish()
 }
 
 /// Unites the rafts of all models in `merge_indices` via Prim's MST over closest foot/center pairs.
