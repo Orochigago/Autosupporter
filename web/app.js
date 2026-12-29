@@ -20,13 +20,14 @@ const state = {
   resins: [],
   resinCategory: "all",
   arrangeAnchor: "center",
-  arrangeRaftMode: "individual",
-  arrangeUnified: false,
+  arrangeRaftMode: "unified", // "unified" | "grid"
   plate: null,
   selectedId: null,
   tool: "orbit", // "orbit" | "move"
   modelGroups: new Map(), // modelId -> { group, partMesh }
   dragging: null,
+  undoStack: [],
+  redoStack: [],
 };
 
 const els = {
@@ -61,14 +62,13 @@ const els = {
   toolMove: document.getElementById("tool-move"),
   arrangeBtn: document.getElementById("arrange-btn"),
   arrangePopover: document.getElementById("arrange-popover"),
-  arrangeUnifiedBar: document.getElementById("arrange-unified-bar"),
-  arrangeStep2: document.getElementById("arrange-step2"),
-  unifiedRaftList: document.getElementById("unified-raft-list"),
-  arrangeError2: document.getElementById("arrange-error2"),
   arrangeRaftBar: document.getElementById("arrange-raft-bar"),
+  unifiedRaftList: document.getElementById("unified-raft-list"),
   arrangeError: document.getElementById("arrange-error"),
   arrangeCancelBtn: document.getElementById("arrange-cancel-btn"),
   arrangeApplyBtn: document.getElementById("arrange-apply-btn"),
+  undoBtn: document.getElementById("undo-btn"),
+  redoBtn: document.getElementById("redo-btn"),
   resetCamBtn: document.getElementById("reset-cam-btn"),
   transformBar: document.getElementById("transform-bar"),
   selModelName: document.getElementById("sel-model-name"),
@@ -1000,7 +1000,48 @@ async function uploadFiles(files) {
   }
 }
 
+// Undo/Redo system
+function saveUndoState() {
+  if (!state.plate) return;
+  const snapshot = JSON.stringify(state.plate.models);
+  state.undoStack.push(snapshot);
+  if (state.undoStack.length > 50) state.undoStack.shift(); // Limit stack size
+  state.redoStack = []; // Clear redo on new action
+}
+
+async function undo() {
+  if (state.undoStack.length === 0) return;
+  const current = JSON.stringify(state.plate?.models || []);
+  state.redoStack.push(current);
+  const snapshot = state.undoStack.pop();
+  await restoreState(snapshot);
+}
+
+async function redo() {
+  if (state.redoStack.length === 0) return;
+  const current = JSON.stringify(state.plate?.models || []);
+  state.undoStack.push(current);
+  const snapshot = state.redoStack.pop();
+  await restoreState(snapshot);
+}
+
+async function restoreState(modelsJson) {
+  showError("");
+  try {
+    const models = JSON.parse(modelsJson);
+    // For now, we'll use patchModel to restore individual models
+    // This is a simplified version - full undo would need API support
+    showStatus("Ripristino stato...");
+    // TODO: Implement proper undo/redo with API endpoint
+    showStatus("Undo/Redo: funzionalità in sviluppo");
+  } catch (err) {
+    showError("Errore ripristino stato: " + err.message);
+  }
+}
+
 async function patchModel(id, patch, reloadMeshes = false) {
+  // Save state before mutation for undo
+  saveUndoState();
   showError("");
   try {
     const resp = await apiJson(`/api/plate/models/${encodeURIComponent(id)}`, {
@@ -1074,43 +1115,30 @@ function setArrangeOpen(open) {
   els.arrangePopover.hidden = !open;
   els.arrangeBtn.setAttribute("aria-expanded", String(open));
   els.arrangeError.hidden = true;
-  els.arrangeError2.hidden = true;
   if (open) {
-    // Reset to step 1
-    state.arrangeUnified = false;
-    state.arrangeRaftMode = "individual";
-    els.arrangeStep2.hidden = true;
-    updateUnifiedRaftChecklist();
-    // Reset UI pills
-    for (const b of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
-      b.classList.toggle("active", b.dataset.unified === "no");
-    }
+    // Reset to default
+    state.arrangeRaftMode = "unified";
     for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
-      b.classList.toggle("active", b.dataset.raft === "individual");
+      b.classList.toggle("active", b.dataset.raft === "unified");
     }
+    // Show checklist for unified mode
+    els.unifiedRaftList.hidden = false;
+    updateUnifiedRaftChecklist();
   }
 }
 
 async function arrangePlate() {
   els.arrangeError.hidden = true;
-  els.arrangeError2.hidden = true;
   showError("");
   let unifiedIds = null;
-  if (state.arrangeUnified) {
-    // Get selected models from checklist
+  // Get selected models from checklist (always shown for "Collegata")
+  if (state.arrangeRaftMode === "unified") {
     unifiedIds = [...els.unifiedRaftList.querySelectorAll("input:checked")].map((el) => el.value);
     if (unifiedIds.length < 2) {
-      els.arrangeError2.textContent = "Seleziona almeno 2 modelli per la zattera unica.";
-      els.arrangeError2.hidden = false;
+      els.arrangeError.textContent = "Seleziona almeno 2 modelli per collegare le zattere.";
+      els.arrangeError.hidden = false;
       return;
     }
-  }
-  // Determine raft mode based on selection
-  let raftMode = "individual";
-  if (state.arrangeUnified) {
-    raftMode = "unified";
-  } else {
-    raftMode = state.arrangeRaftMode;
   }
   try {
     const resp = await apiJson("/api/plate/arrange", {
@@ -1119,23 +1147,19 @@ async function arrangePlate() {
       body: JSON.stringify({
         anchor: state.arrangeAnchor,
         unified_raft_model_ids: unifiedIds,
-        raft_mode: raftMode,
+        raft_mode: state.arrangeRaftMode,
       }),
     });
     setArrangeOpen(false);
     renderPlate(resp, true);
     const outside = resp.plate.models.filter((m) => !m.in_bounds).length;
     let statusMsg;
-    if (state.arrangeUnified) {
-      statusMsg = `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`;
-    } else if (raftMode === "grid") {
+    if (state.arrangeRaftMode === "unified") {
+      statusMsg = `Auto-disponi completato con zattera collegata (${unifiedIds.length} modelli uniti).`;
+    } else {
       statusMsg = outside > 0
         ? `Auto-disponi (griglia) completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
         : "Auto-disponi (griglia) completato senza collisioni.";
-    } else {
-      statusMsg = outside > 0
-        ? `Auto-disponi completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
-        : "Auto-disponi completato senza collisioni.";
     }
     showStatus(statusMsg);
   } catch (err) {
@@ -1297,41 +1321,31 @@ async function init() {
   els.arrangeBtn.addEventListener("click", () => setArrangeOpen(els.arrangePopover.hidden));
   els.arrangeCancelBtn.addEventListener("click", () => setArrangeOpen(false));
   els.arrangeApplyBtn.addEventListener("click", arrangePlate);
-  // Step 1: Zattera unica? (No/Sì)
-  for (const btn of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
-    btn.addEventListener("click", () => {
-      state.arrangeUnified = btn.dataset.unified === "yes";
-      for (const b of els.arrangeUnifiedBar.querySelectorAll(".pill-btn")) {
-        b.classList.toggle("active", b === btn);
-      }
-      // Show/hide step 2 (checklist)
-      els.arrangeStep2.hidden = !state.arrangeUnified;
-      // If unified, force raft mode to "unified"
-      if (state.arrangeUnified) {
-        state.arrangeRaftMode = "unified";
-        for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
-          b.classList.toggle("active", b.dataset.raft === "unified");
-        }
-      } else {
-        // Default to individual when not unified
-        state.arrangeRaftMode = "individual";
-        for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
-          b.classList.toggle("active", b.dataset.raft === "individual");
-        }
-      }
-    });
-  }
-  // Step 3: Quale tipo di zattera? (Individuali/Griglia quadrata/Unica)
+  // Raft mode pills (Collegata/A griglia)
   for (const btn of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
     btn.addEventListener("click", () => {
       state.arrangeRaftMode = btn.dataset.raft;
       for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
         b.classList.toggle("active", b === btn);
       }
+      // Show checklist only for "Collegata" mode
+      els.unifiedRaftList.hidden = state.arrangeRaftMode !== "unified";
     });
   }
   els.resetCamBtn.addEventListener("click", () => {
     resetCamera(state.printers.find((p) => p.id === els.printerSelect.value));
+  });
+  els.undoBtn.addEventListener("click", undo);
+  els.redoBtn.addEventListener("click", redo);
+  // Keyboard shortcuts for undo/redo
+  window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key === "z") {
+      e.preventDefault();
+      undo();
+    } else if (e.ctrlKey && e.key === "y") {
+      e.preventDefault();
+      redo();
+    }
   });
 
   // Selected model numeric transforms
