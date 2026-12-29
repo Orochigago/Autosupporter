@@ -1072,10 +1072,8 @@ function setArrangeOpen(open) {
   els.arrangeBtn.setAttribute("aria-expanded", String(open));
   els.arrangeError.hidden = true;
   if (open) {
-    updateUnifiedRaftChecklist();
-    // Show unified raft list only when "unified" mode is selected
-    const isUnified = state.arrangeRaftMode === "unified";
-    els.unifiedRaftList.hidden = !isUnified;
+    // Unified raft checklist no longer needed - unified mode auto-merges all models
+    els.unifiedRaftList.hidden = true;
   }
 }
 
@@ -1084,9 +1082,10 @@ async function arrangePlate() {
   showError("");
   let unifiedIds = null;
   if (state.arrangeRaftMode === "unified") {
-    unifiedIds = [...els.unifiedRaftList.querySelectorAll("input:checked")].map((el) => el.value);
+    // Auto-include all models in unified raft (no manual selection needed)
+    unifiedIds = (state.plate?.models || []).map((m) => m.id);
     if (unifiedIds.length < 2) {
-      els.arrangeError.textContent = "Seleziona almeno 2 modelli per creare una zattera unica.";
+      els.arrangeError.textContent = "Servono almeno 2 modelli per la zattera unica.";
       els.arrangeError.hidden = false;
       return;
     }
@@ -1282,9 +1281,8 @@ async function init() {
       for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
         b.classList.toggle("active", b === btn);
       }
-      // Update unified raft list visibility immediately
-      const isUnified = state.arrangeRaftMode === "unified";
-      els.unifiedRaftList.hidden = !isUnified;
+      // Unified raft checklist no longer used - always hidden
+      els.unifiedRaftList.hidden = true;
     });
   }
   for (const btn of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
