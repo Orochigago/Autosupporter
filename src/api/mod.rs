@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -21,9 +21,10 @@ use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<TriangulationEngine>,
+    pub engine: Arc<RwLock<TriangulationEngine>>,
     pub calibrations: Arc<Mutex<HashMap<(String, String), CalibrationState>>>,
     pub plate: Arc<Mutex<PlateStore>>,
+    pub data_dir: PathBuf,
     pub exports_dir: PathBuf,
 }
 
@@ -101,6 +102,13 @@ pub struct OpenSatelliteRequest {
     pub launch: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FillPlateRequest {
+    pub model_id: String,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -137,6 +145,8 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/health", get(health))
         .route("/api/printers", get(list_printers))
         .route("/api/resins", get(list_resins))
+        .route("/api/presets/printers", post(save_printer_preset))
+        .route("/api/presets/resins", post(save_resin_preset))
         .route("/api/triangulate", post(triangulate))
         .route("/api/calibration/feedback", post(calibration_feedback))
         .route("/api/network/sdcp/estimate-upload", post(sdcp_estimate_upload))
@@ -151,11 +161,21 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/api/plate/models/{id}/duplicate", post(duplicate_plate_model))
         .route("/api/plate/models/{id}/stl", get(get_plate_model_stl))
         .route("/api/plate/arrange", post(arrange_plate))
+        .route("/api/plate/fill", post(fill_plate))
         .route("/api/plate/auto-support", post(auto_support_plate))
         .route("/api/plate/export", post(export_plate))
         .route("/api/plate/open-satellite", post(open_satellite))
         .fallback_service(ServeDir::new(web_dir))
         .with_state(state)
+}
+
+fn lock_err(msg: &'static str) -> ApiError {
+    ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: msg.to_string(),
+        details: None,
+    }
 }
 
 fn map_plate_err(e: PlateError) -> ApiError {
@@ -166,7 +186,7 @@ fn map_plate_err(e: PlateError) -> ApiError {
             message: e.to_string(),
             details: None,
         },
-        PlateError::Mesh(_) | PlateError::EmptyPlate => ApiError {
+        PlateError::Mesh(_) | PlateError::EmptyPlate | PlateError::OverflowOnPlate(_) => ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code: "VALIDATION_ERROR",
             message: e.to_string(),
@@ -194,34 +214,89 @@ fn map_plate_err(e: PlateError) -> ApiError {
     }
 }
 
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
+async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    Ok(Json(HealthResponse {
         status: "ok",
-        printers_count: state.engine.db().printers.len(),
-        resins_count: state.engine.db().resins.len(),
+        printers_count: eng.db().printers.len(),
+        resins_count: eng.db().resins.len(),
         sidecars: sidecar_status(),
-    })
+    }))
 }
 
-async fn list_printers(State(state): State<AppState>) -> Json<PrintersResponse> {
-    Json(PrintersResponse {
-        printers: state.engine.db().printers.clone(),
-    })
+async fn list_printers(State(state): State<AppState>) -> Result<Json<PrintersResponse>, ApiError> {
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    Ok(Json(PrintersResponse {
+        printers: eng.db().printers.clone(),
+    }))
 }
 
-async fn list_resins(State(state): State<AppState>) -> Json<ResinsResponse> {
-    Json(ResinsResponse {
-        resins: state.engine.db().resins.clone(),
-    })
+async fn list_resins(State(state): State<AppState>) -> Result<Json<ResinsResponse>, ApiError> {
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    Ok(Json(ResinsResponse {
+        resins: eng.db().resins.clone(),
+    }))
+}
+
+async fn save_printer_preset(
+    State(state): State<AppState>,
+    Json(printer): Json<PrinterSpec>,
+) -> Result<Json<PrinterSpec>, ApiError> {
+    let mut eng = state
+        .engine
+        .write()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    let saved = eng
+        .db_mut()
+        .save_user_printer_preset(&state.data_dir, printer)
+        .map_err(|e| ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: e.to_string(),
+            details: None,
+        })?;
+    Ok(Json(saved))
+}
+
+async fn save_resin_preset(
+    State(state): State<AppState>,
+    Json(resin): Json<ResinSpec>,
+) -> Result<Json<ResinSpec>, ApiError> {
+    let mut eng = state
+        .engine
+        .write()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    let saved = eng
+        .db_mut()
+        .save_user_resin_preset(&state.data_dir, resin)
+        .map_err(|e| ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "VALIDATION_ERROR",
+            message: e.to_string(),
+            details: None,
+        })?;
+    Ok(Json(saved))
 }
 
 async fn get_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
-    let store = state.plate.lock().map_err(|_| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "INTERNAL_ERROR",
-        message: "plate state lock poisoned".to_string(),
-        details: None,
-    })?;
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    let mut store = state
+        .plate
+        .lock()
+        .map_err(|_| lock_err("plate state lock poisoned"))?;
+    store.refresh_capacity_and_collisions(&eng);
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
         sidecars: sidecar_status(),
@@ -232,17 +307,28 @@ async fn update_plate_settings(
     State(state): State<AppState>,
     Json(settings): Json<PlateSettings>,
 ) -> Result<Json<PlateResponse>, ApiError> {
-    let mut store = state.plate.lock().map_err(|_| ApiError {
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store.update_settings(settings, &eng).map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         code: "INTERNAL_ERROR",
-        message: "plate state lock poisoned".to_string(),
+        message: format!("settings update task failed: {e}"),
         details: None,
-    })?;
-    store
-        .update_settings(settings, &state.engine)
-        .map_err(map_plate_err)?;
+    })??;
+
     Ok(Json(PlateResponse {
-        plate: store.state.clone(),
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }
@@ -267,15 +353,13 @@ async fn upload_plate_model(
     let plate_arc = state.plate.clone();
     let engine_arc = state.engine.clone();
     let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
-        let mut store = plate_arc.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
-        store
-            .add_model(clean_name, &body, &engine_arc)
-            .map_err(map_plate_err)?;
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store.add_model(clean_name, &body, &eng).map_err(map_plate_err)?;
         Ok(store.state.clone())
     })
     .await
@@ -300,14 +384,14 @@ async fn patch_plate_model(
     let plate_arc = state.plate.clone();
     let engine_arc = state.engine.clone();
     let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
-        let mut store = plate_arc.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
         store
-            .transform_model(&id, patch, &engine_arc)
+            .transform_model(&id, patch, &eng)
             .map_err(map_plate_err)?;
         Ok(store.state.clone())
     })
@@ -332,15 +416,13 @@ async fn duplicate_plate_model(
     let plate_arc = state.plate.clone();
     let engine_arc = state.engine.clone();
     let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
-        let mut store = plate_arc.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
-        store
-            .duplicate_model(&id, &engine_arc)
-            .map_err(map_plate_err)?;
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store.duplicate_model(&id, &eng).map_err(map_plate_err)?;
         Ok(store.state.clone())
     })
     .await
@@ -358,15 +440,49 @@ async fn duplicate_plate_model(
 }
 
 async fn arrange_plate(State(state): State<AppState>) -> Result<Json<PlateResponse>, ApiError> {
-    let mut store = state.plate.lock().map_err(|_| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "INTERNAL_ERROR",
-        message: "plate state lock poisoned".to_string(),
-        details: None,
-    })?;
-    store.arrange_plate(&state.engine).map_err(map_plate_err)?;
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    let mut store = state
+        .plate
+        .lock()
+        .map_err(|_| lock_err("plate state lock poisoned"))?;
+    store.arrange_plate(&eng).map_err(map_plate_err)?;
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
+        sidecars: sidecar_status(),
+    }))
+}
+
+async fn fill_plate(
+    State(state): State<AppState>,
+    Json(req): Json<FillPlateRequest>,
+) -> Result<Json<PlateResponse>, ApiError> {
+    let plate_arc = state.plate.clone();
+    let engine_arc = state.engine.clone();
+    let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+        store
+            .fill_plate_with_selected(&req.model_id, req.count, &eng)
+            .map_err(map_plate_err)?;
+        Ok(store.state.clone())
+    })
+    .await
+    .map_err(|e| ApiError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "INTERNAL_ERROR",
+        message: format!("fill plate task failed: {e}"),
+        details: None,
+    })??;
+
+    Ok(Json(PlateResponse {
+        plate: plate_state,
         sidecars: sidecar_status(),
     }))
 }
@@ -377,14 +493,14 @@ async fn auto_support_plate(
     let plate_arc = state.plate.clone();
     let engine_arc = state.engine.clone();
     let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
-        let mut store = plate_arc.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
+        let eng = engine_arc
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let mut store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
         store.state.settings.auto_supports = true;
-        store.recompute_all(&engine_arc).map_err(map_plate_err)?;
+        store.recompute_all(&eng).map_err(map_plate_err)?;
         store.save().map_err(map_plate_err)?;
         Ok(store.state.clone())
     })
@@ -406,15 +522,15 @@ async fn delete_plate_model(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PlateResponse>, ApiError> {
-    let mut store = state.plate.lock().map_err(|_| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "INTERNAL_ERROR",
-        message: "plate state lock poisoned".to_string(),
-        details: None,
-    })?;
-    store
-        .remove_model(&id, &state.engine)
-        .map_err(map_plate_err)?;
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    let mut store = state
+        .plate
+        .lock()
+        .map_err(|_| lock_err("plate state lock poisoned"))?;
+    store.remove_model(&id, &eng).map_err(map_plate_err)?;
     Ok(Json(PlateResponse {
         plate: store.state.clone(),
         sidecars: sidecar_status(),
@@ -426,12 +542,10 @@ async fn get_plate_model_stl(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let path = {
-        let store = state.plate.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
+        let store = state
+            .plate
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
         store.model_stl_path(&id).map_err(map_plate_err)?
     };
     let bytes = std::fs::read(&path).map_err(|e| ApiError {
@@ -452,27 +566,38 @@ async fn export_plate(
     State(state): State<AppState>,
     Json(req): Json<ExportRequest>,
 ) -> Result<Json<SliceExportReport>, ApiError> {
-    let (stl_paths, layer_height_mm, tri) = {
-        let store = state.plate.lock().map_err(|_| ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "INTERNAL_ERROR",
-            message: "plate state lock poisoned".to_string(),
-            details: None,
-        })?;
+    let (stl_paths, layer_height_mm, tri, printer) = {
+        let eng = state
+            .engine
+            .read()
+            .map_err(|_| lock_err("engine lock poisoned"))?;
+        let store = state
+            .plate
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
         if store.state.models.is_empty() {
             return Err(map_plate_err(PlateError::EmptyPlate));
         }
-        let tri = store.state.last_triangulation.clone().ok_or_else(|| ApiError {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            code: "VALIDATION_ERROR",
-            message: "plate has no computed triangulation profile".to_string(),
-            details: None,
-        })?;
+        let overflow = store.state.models.iter().filter(|m| !m.in_bounds).count();
+        if overflow > 0 {
+            return Err(map_plate_err(PlateError::OverflowOnPlate(overflow)));
+        }
+        let tri = store
+            .state
+            .last_triangulation
+            .clone()
+            .ok_or_else(|| ApiError {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "VALIDATION_ERROR",
+                message: "plate has no computed triangulation profile".to_string(),
+                details: None,
+            })?;
+        let printer = eng.db().find_printer(&store.state.settings.printer_id).cloned();
         let mut paths = Vec::with_capacity(store.state.models.len());
         for m in &store.state.models {
             paths.push(store.model_stl_path(&m.id).map_err(map_plate_err)?);
         }
-        (paths, store.state.settings.layer_height_mm, tri)
+        (paths, store.state.settings.layer_height_mm, tri, printer)
     };
 
     let report = export_with_sidecars(
@@ -481,6 +606,7 @@ async fn export_plate(
         &req.format,
         layer_height_mm,
         &tri,
+        printer.as_ref(),
     )
     .map_err(|e| ApiError {
         status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -502,12 +628,9 @@ async fn open_satellite(
 
     let report = tokio::task::spawn_blocking(move || -> Result<SatelliteExportReport, ApiError> {
         let (mesh, tri) = {
-            let store = plate_arc.lock().map_err(|_| ApiError {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "INTERNAL_ERROR",
-                message: "plate state lock poisoned".to_string(),
-                details: None,
-            })?;
+            let store = plate_arc
+                .lock()
+                .map_err(|_| lock_err("plate state lock poisoned"))?;
             store.build_supported_plate_mesh().map_err(map_plate_err)?
         };
         export_plate_for_satellite(&mesh, &exports_dir, &tri, launch).map_err(|e| ApiError {
@@ -532,7 +655,11 @@ async fn triangulate(
     State(state): State<AppState>,
     Json(req): Json<TriangulationRequest>,
 ) -> Result<Json<TriangulationResult>, ApiError> {
-    state.engine.triangulate(&req).map(Json).map_err(|e| match e {
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    eng.triangulate(&req).map(Json).map_err(|e| match e {
         EngineError::UnknownPrinter(_) | EngineError::UnknownResin(_) => ApiError {
             status: StatusCode::NOT_FOUND,
             code: "RESOURCE_NOT_FOUND",
@@ -552,7 +679,11 @@ async fn calibration_feedback(
     State(state): State<AppState>,
     Json(req): Json<CalibrationFeedbackRequest>,
 ) -> Result<Json<CalibrationAdjustment>, ApiError> {
-    if state.engine.db().find_printer(&req.printer_id).is_none() {
+    let eng = state
+        .engine
+        .read()
+        .map_err(|_| lock_err("engine lock poisoned"))?;
+    if eng.db().find_printer(&req.printer_id).is_none() {
         return Err(ApiError {
             status: StatusCode::NOT_FOUND,
             code: "RESOURCE_NOT_FOUND",
@@ -560,7 +691,7 @@ async fn calibration_feedback(
             details: None,
         });
     }
-    if state.engine.db().find_resin(&req.resin_id).is_none() {
+    if eng.db().find_resin(&req.resin_id).is_none() {
         return Err(ApiError {
             status: StatusCode::NOT_FOUND,
             code: "RESOURCE_NOT_FOUND",
@@ -568,24 +699,30 @@ async fn calibration_feedback(
             details: None,
         });
     }
-    let mut map = state.calibrations.lock().map_err(|_| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        code: "INTERNAL_ERROR",
-        message: "calibration state lock poisoned".to_string(),
-        details: None,
-    })?;
-    let entry = map
-        .entry((req.printer_id.clone(), req.resin_id.clone()))
-        .or_insert_with(|| CalibrationState::new(req.printer_id.clone(), req.resin_id.clone()));
-    let adj = apply_feedback(entry, req.feedback);
+    let (adj, updated_state) = {
+        let mut map = state
+            .calibrations
+            .lock()
+            .map_err(|_| lock_err("calibration state lock poisoned"))?;
+        let entry = map
+            .entry((req.printer_id.clone(), req.resin_id.clone()))
+            .or_insert_with(|| {
+                let mut st = CalibrationState::new(req.printer_id.clone(), req.resin_id.clone());
+                if let Ok(store) = state.plate.lock() {
+                    st.k_macchina = store.saved_k_macchina(&req.printer_id, &req.resin_id);
+                }
+                st
+            });
+        (apply_feedback(entry, req.feedback), entry.clone())
+    };
 
-    // Sync updated k_macchina into persistent plate settings if matching printer/resin.
     if let Ok(mut store) = state.plate.lock() {
+        let _ = store.save_calibration(updated_state);
         if store.state.settings.printer_id == req.printer_id
             && store.state.settings.resin_id == req.resin_id
         {
             store.state.settings.k_macchina = adj.updated_k_macchina;
-            let _ = store.recompute_all(&state.engine);
+            let _ = store.recompute_all(&eng);
             let _ = store.save();
         }
     }

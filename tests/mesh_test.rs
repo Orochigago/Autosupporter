@@ -81,6 +81,7 @@ fn generates_raft_and_vertical_support_pillars() {
         critical_overhang_angle_deg: 36.0,
         anchor_density: "standard".to_string(),
         suction_cup_warning: false,
+        ..Default::default()
     };
     let sup = generate_supports(&mesh, &preset, DEFAULT_RAFT_CLEARANCE_MM);
     assert!(!sup.tips.is_empty());

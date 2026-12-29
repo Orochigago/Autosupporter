@@ -111,6 +111,7 @@ fn generates_thin_selective_bracing_and_printable_stl_mesh() {
         critical_overhang_angle_deg: 36.0,
         anchor_density: "standard".to_string(),
         suction_cup_warning: false,
+        ..Default::default()
     };
     let sup = generate_supports(&mesh, &preset, MULTI_PLATE_RAFT_CLEARANCE_MM + 8.0);
     assert!(!sup.trunks.is_empty());
@@ -135,9 +136,10 @@ async fn open_satellite_endpoint_exports_supported_stl_and_profile() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let plate = PlateStore::load(&tmp_dir).expect("plate init");
     let state = AppState {
-        engine: Arc::new(TriangulationEngine::new(db)),
+        engine: Arc::new(std::sync::RwLock::new(TriangulationEngine::new(db))),
         calibrations: Arc::new(Mutex::new(HashMap::new())),
         plate: Arc::new(Mutex::new(plate)),
+        data_dir: tmp_dir.clone(),
         exports_dir: tmp_dir.join("exports"),
     };
     let app = build_router(state, root.join("web"));

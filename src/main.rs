@@ -77,9 +77,10 @@ async fn main() {
     );
 
     let state = AppState {
-        engine: Arc::new(TriangulationEngine::new(db)),
+        engine: Arc::new(std::sync::RwLock::new(TriangulationEngine::new(db))),
         calibrations: Arc::new(Mutex::new(HashMap::new())),
         plate: Arc::new(Mutex::new(plate)),
+        data_dir,
         exports_dir,
     };
 

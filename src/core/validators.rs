@@ -33,8 +33,53 @@ pub fn validate_printer(p: &PrinterSpec) -> Result<(), ValidationError> {
             return Err(err(axis, format!("must be > 0, got {v}")));
         }
     }
+    check_finite_range("safe_margin_mm", p.safe_margin_mm, 0.0, 15.0)?;
+    if p.build_volume_mm.x <= 2.0 * p.safe_margin_mm + 20.0 {
+        return Err(err(
+            "safe_margin_mm",
+            format!(
+                "build_volume_mm.x ({}) too small for safe_margin_mm ({})",
+                p.build_volume_mm.x, p.safe_margin_mm
+            ),
+        ));
+    }
+    if p.build_volume_mm.y <= 2.0 * p.safe_margin_mm + 20.0 {
+        return Err(err(
+            "safe_margin_mm",
+            format!(
+                "build_volume_mm.y ({}) too small for safe_margin_mm ({})",
+                p.build_volume_mm.y, p.safe_margin_mm
+            ),
+        ));
+    }
     check_finite_range("pixel_xy_um.x", p.pixel_xy_um.x, 5.0, 200.0)?;
     check_finite_range("pixel_xy_um.y", p.pixel_xy_um.y, 5.0, 200.0)?;
+    if let Some(res) = p.display_resolution {
+        if res.x > 0 && res.y > 0 {
+            let calc_px_x = (p.build_volume_mm.x * 1000.0) / (res.x as f64);
+            let calc_px_y = (p.build_volume_mm.y * 1000.0) / (res.y as f64);
+            let ratio_x = calc_px_x / p.pixel_xy_um.x;
+            let ratio_y = calc_px_y / p.pixel_xy_um.y;
+            if !(0.85..=1.15).contains(&ratio_x) {
+                return Err(err(
+                    "pixel_xy_um.x",
+                    format!(
+                        "pixel X {} µm deviates >15% from build_volume/resolution ({calc_px_x:.2} µm)",
+                        p.pixel_xy_um.x
+                    ),
+                ));
+            }
+            if !(0.85..=1.15).contains(&ratio_y) {
+                return Err(err(
+                    "pixel_xy_um.y",
+                    format!(
+                        "pixel Y {} µm deviates >15% from build_volume/resolution ({calc_px_y:.2} µm)",
+                        p.pixel_xy_um.y
+                    ),
+                ));
+            }
+        }
+    }
     check_finite_range(
         "irradiance_baseline_mw_cm2",
         p.irradiance_baseline_mw_cm2,
@@ -88,6 +133,17 @@ pub fn validate_resin(r: &ResinSpec) -> Result<(), ValidationError> {
     }
     check_finite_range("viscosity_25c_mpa_s", r.viscosity_25c_mpa_s, 10.0, 10000.0)?;
     check_finite_range("pigment_factor_default", r.pigment_factor_default, 0.5, 2.5)?;
+    let hex = r.color_hex.trim();
+    if !hex.is_empty()
+        && !(hex.len() == 7
+            && hex.starts_with('#')
+            && hex[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(err(
+            "color_hex",
+            format!("expected #RRGGBB format, got '{hex}'"),
+        ));
+    }
     Ok(())
 }
 

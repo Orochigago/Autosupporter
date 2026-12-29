@@ -2,9 +2,22 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 
+const COLOR_HEX = {
+  grey: "#7d848d",
+  navy_grey: "#485366",
+  black: "#1e2024",
+  white: "#ebeef2",
+  beige: "#dfc09f",
+  clear: "#cbe7ff",
+  translucent_green: "#2cb696",
+  aqua_blue: "#3898ec",
+  red: "#b8443a",
+};
+
 const state = {
   printers: [],
   resins: [],
+  resinCategory: "all",
   plate: null,
   selectedId: null,
   tool: "orbit", // "orbit" | "move"
@@ -15,7 +28,11 @@ const state = {
 const els = {
   sidecarStatus: document.getElementById("sidecar-status"),
   printerSelect: document.getElementById("printer-select"),
+  printerMeta: document.getElementById("printer-meta"),
+  resinFilterBar: document.getElementById("resin-filter-bar"),
   resinSelect: document.getElementById("resin-select"),
+  colorSelect: document.getElementById("color-select"),
+  colorDot: document.getElementById("color-dot"),
   plateCount: document.getElementById("plate-count"),
   dropzone: document.getElementById("dropzone"),
   stlInput: document.getElementById("stl-input"),
@@ -33,6 +50,7 @@ const els = {
   satelliteBtn: document.getElementById("satellite-btn"),
   viewport: document.getElementById("viewport"),
   plateDims: document.getElementById("plate-dims"),
+  plateCapacity: document.getElementById("plate-capacity"),
   hudHint: document.getElementById("hud-hint"),
   emptyHint: document.getElementById("empty-hint"),
   toolOrbit: document.getElementById("tool-orbit"),
@@ -42,6 +60,7 @@ const els = {
   transformBar: document.getElementById("transform-bar"),
   selModelName: document.getElementById("sel-model-name"),
   selOrientBtn: document.getElementById("sel-orient-btn"),
+  selFillBtn: document.getElementById("sel-fill-btn"),
   selMirrorBtn: document.getElementById("sel-mirror-btn"),
   selDupBtn: document.getElementById("sel-dup-btn"),
   tX: document.getElementById("t-x"),
@@ -65,6 +84,13 @@ const els = {
   peelMeterVal: document.getElementById("peel-meter-val"),
   peelFill: document.getElementById("peel-fill"),
   advTableBody: document.getElementById("adv-table-body"),
+  removalProtocol: document.getElementById("removal-protocol"),
+  presetName: document.getElementById("preset-name"),
+  presetCat: document.getElementById("preset-cat"),
+  presetVisc: document.getElementById("preset-visc"),
+  presetElong: document.getElementById("preset-elong"),
+  savePresetBtn: document.getElementById("save-preset-btn"),
+  presetNote: document.getElementById("preset-note"),
   diagnosticsList: document.getElementById("diagnostics-list"),
   todosList: document.getElementById("todos-list"),
   sdcpIp: document.getElementById("sdcp-ip"),
@@ -171,6 +197,9 @@ function drawBuildPlate(printer) {
   plateGroup.clear();
   if (!printer) return;
   const { x, y, z } = printer.build_volume_mm;
+  const margin = printer.safe_margin_mm ?? 2.0;
+  const ux = Math.max(10, x - 2 * margin);
+  const uy = Math.max(10, y - 2 * margin);
   els.plateDims.textContent = `${x.toFixed(1)} × ${y.toFixed(1)} × ${z.toFixed(0)} mm`;
 
   const slab = new THREE.Mesh(
@@ -180,23 +209,95 @@ function drawBuildPlate(printer) {
   slab.position.set(0, -1, 0);
   plateGroup.add(slab);
 
-  const grid = new THREE.GridHelper(
-    Math.max(x, y),
-    Math.round(Math.max(x, y) / 10),
-    0x3b4048,
-    0x25282e,
+  // Accurate metric grid lines (10 mm minor, 50 mm major)
+  const minorPts = [];
+  const majorPts = [];
+  const halfX = x * 0.5;
+  const halfY = y * 0.5;
+  for (let gx = -Math.floor(halfX / 10) * 10; gx <= halfX; gx += 10) {
+    const arr = gx % 50 === 0 ? majorPts : minorPts;
+    arr.push(gx, 0.06, -halfY, gx, 0.06, halfY);
+  }
+  for (let gy = -Math.floor(halfY / 10) * 10; gy <= halfY; gy += 10) {
+    const arr = gy % 50 === 0 ? majorPts : minorPts;
+    arr.push(-halfX, 0.06, gy, halfX, 0.06, gy);
+  }
+  if (minorPts.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(minorPts, 3));
+    plateGroup.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x25282e })));
+  }
+  if (majorPts.length) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(majorPts, 3));
+    plateGroup.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x3b4048 })));
+  }
+
+  // Amber inner LCD safe-margin frame
+  const safePts = [
+    -ux * 0.5, 0.08, -uy * 0.5, ux * 0.5, 0.08, -uy * 0.5,
+    ux * 0.5, 0.08, -uy * 0.5, ux * 0.5, 0.08, uy * 0.5,
+    ux * 0.5, 0.08, uy * 0.5, -ux * 0.5, 0.08, uy * 0.5,
+    -ux * 0.5, 0.08, uy * 0.5, -ux * 0.5, 0.08, -uy * 0.5,
+  ];
+  const safeGeo = new THREE.BufferGeometry();
+  safeGeo.setAttribute("position", new THREE.Float32BufferAttribute(safePts, 3));
+  plateGroup.add(
+    new THREE.LineSegments(
+      safeGeo,
+      new THREE.LineBasicMaterial({ color: 0xe5a00d, transparent: true, opacity: 0.45 }),
+    ),
   );
-  grid.position.y = 0.05;
-  grid.scale.set(x / Math.max(x, y), 1, y / Math.max(x, y));
-  plateGroup.add(grid);
 
   const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(x, z, y));
   const line = new THREE.LineSegments(
     edges,
-    new THREE.LineBasicMaterial({ color: 0x2d3138, transparent: true, opacity: 0.7 }),
+    new THREE.LineBasicMaterial({ color: 0x2d3138, transparent: true, opacity: 0.65 }),
   );
   line.position.set(0, z / 2, 0);
   plateGroup.add(line);
+}
+
+function populatePrinterSelect() {
+  els.printerSelect.innerHTML = "";
+  const groups = new Map();
+  for (const p of state.printers) {
+    const brand = p.is_user_preset ? "Preset Utente" : (p.brand || "Altro");
+    if (!groups.has(brand)) groups.set(brand, []);
+    groups.get(brand).push(p);
+  }
+  for (const [brand, list] of groups.entries()) {
+    const og = document.createElement("optgroup");
+    og.label = brand;
+    for (const p of list) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      og.appendChild(opt);
+    }
+    els.printerSelect.appendChild(og);
+  }
+}
+
+function populateResinSelect(keepValue) {
+  const prev = keepValue ?? els.resinSelect.value;
+  els.resinSelect.innerHTML = "";
+  const filtered = state.resins.filter((r) => {
+    if (state.resinCategory === "all") return true;
+    if (r.category === state.resinCategory) return true;
+    return Array.isArray(r.tags) && r.tags.includes(state.resinCategory);
+  });
+  for (const r of filtered) {
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    opt.textContent = r.is_user_preset ? `★ ${r.name}` : r.name;
+    els.resinSelect.appendChild(opt);
+  }
+  if (filtered.some((r) => r.id === prev)) {
+    els.resinSelect.value = prev;
+  } else if (filtered.length > 0) {
+    els.resinSelect.value = filtered[0].id;
+  }
 }
 
 function setTool(tool) {
@@ -375,6 +476,25 @@ async function syncModels3D(models) {
         group.add(spot);
       }
 
+      // 2D Footprint indicator on the build plate (red if overflow or collision)
+      const fpW = m.footprint_width_mm || ((m.analysis.bounds?.size_mm?.x ?? 25) + 5);
+      const fpD = m.footprint_depth_mm || ((m.analysis.bounds?.size_mm?.y ?? 25) + 5);
+      const fpColor = !m.in_bounds || m.collides_other ? 0xff3b3b : 0x4ade80;
+      const fpPts = [
+        -fpW * 0.5, 0.14, -fpD * 0.5, fpW * 0.5, 0.14, -fpD * 0.5,
+        fpW * 0.5, 0.14, -fpD * 0.5, fpW * 0.5, 0.14, fpD * 0.5,
+        fpW * 0.5, 0.14, fpD * 0.5, -fpW * 0.5, 0.14, fpD * 0.5,
+        -fpW * 0.5, 0.14, fpD * 0.5, -fpW * 0.5, 0.14, -fpD * 0.5,
+      ];
+      const fpGeo = new THREE.BufferGeometry();
+      fpGeo.setAttribute("position", new THREE.Float32BufferAttribute(fpPts, 3));
+      group.add(
+        new THREE.LineSegments(
+          fpGeo,
+          new THREE.LineBasicMaterial({ color: fpColor, transparent: true, opacity: 0.55 }),
+        ),
+      );
+
       modelsGroup.add(group);
       state.modelGroups.set(m.id, { group, partMesh });
     } catch (err) {
@@ -520,7 +640,14 @@ function renderPlate(resp, reloadMeshes = true) {
   els.sidecarStatus.textContent = `SatelLite ${satOk ? "pronto" : "assente"} · PrusaSlicer ${prusaOk ? "pronto" : "assente"}`;
 
   els.printerSelect.value = settings.printer_id;
-  els.resinSelect.value = settings.resin_id;
+  populateResinSelect(settings.resin_id);
+  els.colorSelect.value = settings.color_override || "";
+  const activeResin = state.resins.find((r) => r.id === settings.resin_id);
+  const dotColor = settings.color_override
+    ? COLOR_HEX[settings.color_override]
+    : (activeResin?.color_hex || COLOR_HEX[activeResin?.color] || "#7d848d");
+  els.colorDot.style.background = dotColor;
+
   els.autoOrient.checked = settings.auto_orient;
   els.autoSupports.checked = settings.auto_supports;
   els.ambientTemp.value = settings.ambient_temp_c;
@@ -530,6 +657,16 @@ function renderPlate(resp, reloadMeshes = true) {
   els.plateCount.textContent = String(models.length);
 
   const activePrinter = state.printers.find((p) => p.id === settings.printer_id);
+  const cap = resp.plate.capacity;
+  if (activePrinter) {
+    const px = `${activePrinter.pixel_xy_um.x}×${activePrinter.pixel_xy_um.y} µm`;
+    const maxN = cap?.max_supported_miniatures ?? "?";
+    els.printerMeta.textContent = `${activePrinter.build_volume_mm.x.toFixed(1)}×${activePrinter.build_volume_mm.y.toFixed(1)} mm · ${activePrinter.resolution_class || ""} (${px}) · max ~${maxN} mini`;
+  }
+  if (cap) {
+    const ov = cap.overflow_count > 0 ? ` · ${cap.overflow_count} FUORI PIATTO` : "";
+    els.plateCapacity.textContent = `Capienza: ${cap.models_fitting} / ${cap.max_supported_miniatures} mini (${cap.utilization_pct.toFixed(0)}%)${ov}`;
+  }
   drawBuildPlate(activePrinter);
 
   els.modelsList.innerHTML = "";
@@ -598,11 +735,16 @@ function renderPlate(resp, reloadMeshes = true) {
     els.advTableBody.innerHTML = "";
     for (const [k, v] of [
       ["Temp effettiva", `${tri.peel_thermal.effective_temp_c.toFixed(1)} °C`],
-      ["Viscosità", `${tri.peel_thermal.effective_viscosity_mpa_s.toFixed(0)} mPa·s`],
+      ["Viscosità reale", `${tri.peel_thermal.effective_viscosity_mpa_s.toFixed(0)} mPa·s`],
+      ["Cinetica UV / Film", `×${(tri.exposure.temp_kinetic_factor ?? 1).toFixed(2)} / ×${(tri.exposure.film_scatter_factor ?? 1).toFixed(2)}`],
+      ["Anti-Aliasing", `AA ${tri.exposure.recommended_aa_level ?? 4} / Grey ${tri.exposure.recommended_aa_grey_pct ?? 25}%`],
+      ["Burn-in raft", `${tri.peel_thermal.bottom_layers} layer (${(tri.peel_thermal.burn_in_thickness_mm ?? 0.25).toFixed(2)} mm)`],
       ["Transition layers", `${tri.peel_thermal.transition_layers}`],
+      ["Lift bifase", `${(tri.peel_thermal.lift_distance_stage1_mm ?? 2).toFixed(1)} + ${(tri.peel_thermal.lift_distance_stage2_mm ?? 3).toFixed(1)} mm`],
       ["Wait after retract", `${tri.peel_thermal.wait_after_retract_s.toFixed(1)} s`],
       ["Wait before lift", `${tri.peel_thermal.wait_before_lift_s.toFixed(1)} s`],
-      ["Punta supporto", `${tri.supports.tip_diameter_mm.toFixed(2)} mm`],
+      ["Punta / Pixel min", `${tri.supports.tip_diameter_mm.toFixed(2)} mm (min ${(tri.supports.min_pixel_tip_mm ?? 0.16).toFixed(2)})`],
+      ["Collo breakaway", `${(tri.supports.neck_constriction_ratio ?? 0.65).toFixed(2)}×`],
       ["Angolo critico", `${tri.supports.critical_overhang_angle_deg.toFixed(0)}°`],
     ]) {
       const tr = document.createElement("tr");
@@ -613,6 +755,7 @@ function renderPlate(resp, reloadMeshes = true) {
       tr.append(td1, td2);
       els.advTableBody.appendChild(tr);
     }
+    els.removalProtocol.textContent = tri.supports.removal_protocol || "";
 
     els.diagnosticsList.innerHTML = "";
     for (const d of tri.diagnostics) {
@@ -654,6 +797,7 @@ async function saveSettings() {
   const payload = {
     printer_id: els.printerSelect.value,
     resin_id: els.resinSelect.value,
+    color_override: els.colorSelect.value || null,
     ambient_temp_c: Number(els.ambientTemp.value) || 22,
     layer_height_mm: Number(els.layerHeight.value) || 0.05,
     k_macchina: Number(els.kMacchina.value) || 1.0,
@@ -670,6 +814,76 @@ async function saveSettings() {
     renderPlate(resp, true);
   } catch (err) {
     showError(err.message);
+  }
+}
+
+async function fillPlate() {
+  if (!state.selectedId) return;
+  showError("");
+  showStatus("Riempimento piatto alla capienza massima...");
+  try {
+    const resp = await apiJson("/api/plate/fill", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: state.selectedId }),
+    });
+    renderPlate(resp, true);
+    showStatus("");
+  } catch (err) {
+    showStatus("");
+    showError(err.message);
+  }
+}
+
+async function saveUserResinPreset() {
+  const name = els.presetName.value.trim();
+  if (!name) {
+    els.presetNote.textContent = "Inserisci un nome per il preset.";
+    return;
+  }
+  const color = els.colorSelect.value || "grey";
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+  const payload = {
+    id: `user_${slug}_${Date.now() % 10000}`,
+    name,
+    brand: "Utente",
+    category: els.presetCat.value,
+    tags: [els.presetCat.value],
+    color,
+    color_hex: COLOR_HEX[color] || "#7d848d",
+    is_user_preset: true,
+    confidence_tier: "estimated",
+    resin_class: els.presetCat.value === "abs_like" ? "abs_like" : els.presetCat.value === "high_res_8k" ? "high_detail" : "standard",
+    is_water_wash: els.presetCat.value === "water_washable",
+    liquid_density_g_cm3: 1.10,
+    solid_density_g_cm3: 1.16,
+    viscosity_25c_mpa_s: Number(els.presetVisc.value) || 250,
+    viscosity_range_mpa_s: null,
+    shore_hardness: "82D",
+    tensile_mpa: 36.0,
+    elongation_pct: Number(els.presetElong.value) || 20,
+    hdt_045mpa_c: null,
+    shrinkage_pct_range: null,
+    ec_mj_cm2: null,
+    dp_um: null,
+    pigment_factor_default: 1.0,
+    estimated_fields: ["ec_mj_cm2", "dp_um"],
+    hardware_todos: [],
+  };
+  try {
+    const saved = await apiJson("/api/presets/resins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.resins.push(saved);
+    state.resinCategory = "all";
+    populateResinSelect(saved.id);
+    els.presetName.value = "";
+    els.presetNote.textContent = `Salvato preset "${saved.name}".`;
+    await saveSettings();
+  } catch (err) {
+    els.presetNote.textContent = err.message;
   }
 }
 
@@ -826,18 +1040,8 @@ async function init() {
   state.printers = printersData.printers;
   state.resins = resinsData.resins;
 
-  for (const p of state.printers) {
-    const opt = document.createElement("option");
-    opt.value = p.id;
-    opt.textContent = p.name;
-    els.printerSelect.appendChild(opt);
-  }
-  for (const r of state.resins) {
-    const opt = document.createElement("option");
-    opt.value = r.id;
-    opt.textContent = r.name;
-    els.resinSelect.appendChild(opt);
-  }
+  populatePrinterSelect();
+  populateResinSelect(plateResp.plate.settings.resin_id);
 
   resizeRenderer();
   window.addEventListener("resize", resizeRenderer);
@@ -853,6 +1057,18 @@ async function init() {
     resetCamera(state.printers.find((p) => p.id === els.printerSelect.value));
   });
   els.resinSelect.addEventListener("change", saveSettings);
+  els.colorSelect.addEventListener("change", saveSettings);
+  for (const btn of els.resinFilterBar.querySelectorAll(".pill-btn")) {
+    btn.addEventListener("click", () => {
+      state.resinCategory = btn.dataset.cat;
+      for (const b of els.resinFilterBar.querySelectorAll(".pill-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+      populateResinSelect();
+    });
+  }
+  els.savePresetBtn.addEventListener("click", saveUserResinPreset);
+  els.selFillBtn.addEventListener("click", fillPlate);
   els.autoOrient.addEventListener("change", saveSettings);
   els.autoSupports.addEventListener("change", saveSettings);
   els.autoSupportBtn.addEventListener("click", async () => {

@@ -4,7 +4,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::core::models::TriangulationResult;
+use crate::core::models::{PrinterSpec, TriangulationResult};
 use crate::core::satellite::find_elegoo_satellite;
 
 #[derive(Debug, Error)]
@@ -73,14 +73,33 @@ pub fn sidecar_status() -> SidecarStatus {
     }
 }
 
-/// Generates a minimal PrusaSlicer mSLA `.ini` config populated from our triangulated physics profile.
+/// Generates a minimal PrusaSlicer mSLA `.ini` config populated from our triangulated physics profile
+/// and the active printer's physical build volume and LCD resolution.
 pub fn write_prusa_ini(
     path: &Path,
     layer_height_mm: f64,
     tri: &TriangulationResult,
+    printer: Option<&PrinterSpec>,
 ) -> Result<(), SlicerError> {
+    let mut printer_block = String::new();
+    if let Some(p) = printer {
+        let bx = p.build_volume_mm.x;
+        let by = p.build_volume_mm.y;
+        let bz = p.build_volume_mm.z;
+        let px_res = p.display_resolution.map(|r| r.x).unwrap_or(0);
+        let py_res = p.display_resolution.map(|r| r.y).unwrap_or(0);
+        printer_block = format!(
+            "bed_shape = 0x0,{bx:.2}x0,{bx:.2}x{by:.2},0x{by:.2}\n\
+max_print_height = {bz:.2}\n\
+display_width = {bx:.2}\n\
+display_height = {by:.2}\n\
+display_pixels_x = {px_res}\n\
+display_pixels_y = {py_res}\n"
+        );
+    }
     let ini = format!(
         "printer_technology = SLA\n\
+{printer_block}\
 layer_height = {layer_height_mm:.3}\n\
 initial_layer_height = {layer_height_mm:.3}\n\
 exposure_time = {:.2}\n\
@@ -110,12 +129,13 @@ pub fn export_with_sidecars(
     target_format: &str,
     layer_height_mm: f64,
     tri: &TriangulationResult,
+    printer: Option<&PrinterSpec>,
 ) -> Result<SliceExportReport, SlicerError> {
     let prusa = find_prusa_slicer().ok_or(SlicerError::PrusaSlicerMissing)?;
     std::fs::create_dir_all(output_dir)?;
 
     let ini_path = output_dir.join("autosupporter_profile.ini");
-    write_prusa_ini(&ini_path, layer_height_mm, tri)?;
+    write_prusa_ini(&ini_path, layer_height_mm, tri, printer)?;
 
     let sl1_path = output_dir.join("plate_export.sl1");
     let mut cmd = Command::new(&prusa);

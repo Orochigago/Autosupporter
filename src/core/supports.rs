@@ -150,6 +150,42 @@ pub struct SupportClassCounts {
     pub fallback_passes: usize,
     #[serde(default)]
     pub fallback_healed: usize,
+    #[serde(default)]
+    pub tensile_safety_factor: f64,
+}
+
+fn default_neck_ratio() -> f64 {
+    0.65
+}
+
+fn preset_class_geometry(preset: &SupportPreset, class: SupportClass) -> (f64, f64, f64) {
+    let (base_tip, base_pen, base_branch) = match class {
+        SupportClass::Anchor | SupportClass::Heavy => (0.55, 0.24, 1.45),
+        SupportClass::Medium => (0.36, 0.15, 1.05),
+        SupportClass::Light => (0.28, 0.12, 0.90),
+        SupportClass::Micro => (0.22, 0.10, 0.78),
+    };
+    let tip_d = round2((base_tip * preset.tip_scale).max(preset.min_pixel_tip_mm));
+    let pen = round2((base_pen * preset.penetration_scale + preset.z_bleed_offset_mm).clamp(0.04, tip_d * 0.65));
+    let branch_d = round2((base_branch * preset.shaft_scale).clamp(tip_d * 1.45, 2.10));
+    (tip_d, pen, branch_d)
+}
+
+fn compute_tensile_safety_factor(tips: &[SupportTip], tensile_mpa: f64, peel_force_n: f64) -> f64 {
+    if tips.is_empty() {
+        return 0.0;
+    }
+    let green_strength_mpa = (0.18 * tensile_mpa.max(15.0)).max(2.0);
+    let area_mm2: f64 = tips
+        .iter()
+        .map(|t| {
+            let r = t.tip_diameter_mm * 0.5;
+            std::f64::consts::PI * r * r
+        })
+        .sum();
+    let capacity_n = area_mm2 * green_strength_mpa;
+    let demand_n = peel_force_n.max(0.5);
+    round2((capacity_n / demand_n).min(99.0))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +204,8 @@ pub struct DetectedIsland {
 pub struct GeneratedSupports {
     pub z_lift_mm: f64,
     pub body_clearance_mm: f64,
+    #[serde(default = "default_neck_ratio")]
+    pub neck_constriction_ratio: f64,
     pub raft: RaftGeometry,
     pub tips: Vec<SupportTip>,
     pub trunks: Vec<ParentTrunk>,
@@ -395,9 +433,9 @@ pub fn generate_supports(
     let mut anchor_count = 0usize;
     let mut unrouted_islands = 0usize;
 
-    const HIGH_LOAD_VOXELS: usize = 160;
-    const MED_LOAD_VOXELS: usize = 110;
-    const LIGHT_LOAD_VOXELS: usize = 65;
+    let high_load_voxels: usize = ((160.0 * preset.load_voxel_scale).round() as usize).max(80);
+    let med_load_voxels: usize = ((110.0 * preset.load_voxel_scale).round() as usize).max(55);
+    let light_load_voxels: usize = ((65.0 * preset.load_voxel_scale).round() as usize).max(30);
 
     // Pass 1: Secure 100% of true islands (0 red spots) BEFORE any Bibbia overhang supports.
     // Size each tip by actual structural cross-section mass just above it (not just Z <= min + 2 mm).
@@ -413,12 +451,10 @@ pub fn generate_supports(
                 && (t.x - pt.x).hypot(t.y - pt.y) < 5.0
                 && (t.z - pt.z).abs() < 6.0
         });
-        let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
-            if is_lowest || (load >= HIGH_LOAD_VOXELS && !near_anchor && anchor_count < 18) {
+        let (class, contact_shape, zone_tag) =
+            if is_lowest || (load >= high_load_voxels && !near_anchor && anchor_count < 18) {
                 (
                     SupportClass::Anchor,
-                    0.55,
-                    0.24,
                     "cone_60",
                     if is_lowest {
                         "local_minimum"
@@ -426,31 +462,14 @@ pub fn generate_supports(
                         "structural_anchor"
                     },
                 )
-            } else if load >= MED_LOAD_VOXELS {
-                (
-                    SupportClass::Medium,
-                    0.36,
-                    0.15,
-                    "micro_sphere",
-                    "true_island_medium",
-                )
-            } else if load >= LIGHT_LOAD_VOXELS || isl.cell_count > 14 {
-                (
-                    SupportClass::Light,
-                    0.28,
-                    0.12,
-                    "micro_sphere",
-                    "true_island",
-                )
+            } else if load >= med_load_voxels {
+                (SupportClass::Medium, "micro_sphere", "true_island_medium")
+            } else if load >= light_load_voxels || isl.cell_count > 14 {
+                (SupportClass::Light, "micro_sphere", "true_island")
             } else {
-                (
-                    SupportClass::Micro,
-                    0.22,
-                    0.10,
-                    "micro_sphere",
-                    "true_island_micro",
-                )
+                (SupportClass::Micro, "micro_sphere", "true_island_micro")
             };
+        let (tip_diameter_mm, penetration_mm, _) = preset_class_geometry(preset, class);
 
         let is_micro = class == SupportClass::Micro;
         let tip_idx = tips.len();
@@ -535,6 +554,7 @@ pub fn generate_supports(
 
         // Tier 3: Tight-crevice micro rescue (still 100% zero-collision on VoxelCollider)
         if routed.is_none() {
+            let (m_tip_d, m_pen, _) = preset_class_geometry(preset, SupportClass::Micro);
             let necks = find_clear_necks_multi(
                 &collider,
                 pt,
@@ -547,7 +567,7 @@ pub fn generate_supports(
                 8,
             );
             for neck in necks {
-                let t = make_tip(neck, SupportClass::Micro, 0.22, 0.10, "micro_sphere", "true_island_micro");
+                let t = make_tip(neck, SupportClass::Micro, m_tip_d, m_pen, "micro_sphere", "true_island_micro");
                 if let Some(b) = route_tip_collision_free(
                     &collider,
                     &mut trunks,
@@ -558,7 +578,7 @@ pub fn generate_supports(
                     body_clearance,
                     0.12,
                     model_center,
-                    Some(0.55),
+                    Some(round2((0.55 * preset.shaft_scale).max(m_tip_d * 1.4))),
                     true,
                 ) {
                     routed = Some((t, b));
@@ -569,6 +589,7 @@ pub fn generate_supports(
 
         // Tier 4: True 3D dog-leg elbow (elbow offset from trunk) for deep pockets like hat/collar.
         if routed.is_none() {
+            let (m_tip_d, m_pen, _) = preset_class_geometry(preset, SupportClass::Micro);
             let necks = find_clear_necks_multi(
                 &collider,
                 pt,
@@ -581,7 +602,7 @@ pub fn generate_supports(
                 12,
             );
             for neck in necks {
-                let t = make_tip(neck, SupportClass::Micro, 0.22, 0.10, "micro_sphere", "true_island_micro");
+                let t = make_tip(neck, SupportClass::Micro, m_tip_d, m_pen, "micro_sphere", "true_island_micro");
                 if let Some(b) = route_tip_dogleg_3d(
                     &collider,
                     &mut trunks,
@@ -660,11 +681,7 @@ pub fn generate_supports(
         });
     }
 
-    let adaptive_spacing = if preset.anchor_density == "high" {
-        2.4
-    } else {
-        3.0
-    };
+    let adaptive_spacing = preset.overhang_spacing_mm.clamp(1.8, 3.6);
     let min_dist_sq = adaptive_spacing * adaptive_spacing;
     let min_island_clear_sq = 2.4 * 2.4;
     let max_overhang_tips = if preset.estimated_mass_g >= 80.0 {
@@ -708,53 +725,23 @@ pub fn generate_supports(
                 }
 
                 let load = collider.count_occupied_above(cand.pt, 1.4, 0.25, 1.6);
-                let (class, tip_diameter_mm, penetration_mm, contact_shape, zone_tag) =
-                    if cand.is_slender {
-                        (
-                            SupportClass::Micro,
-                            0.22,
-                            0.10,
-                            "micro_sphere",
-                            "slender_weapon",
-                        )
-                    } else if preset.estimated_mass_g >= 80.0
-                        && !cand.is_front_salient
-                        && load >= HIGH_LOAD_VOXELS
-                    {
-                        (
-                            SupportClass::Heavy,
-                            0.55,
-                            0.24,
-                            "cone_60",
-                            "heavy_structural",
-                        )
-                    } else if (is_flat_hem && load >= MED_LOAD_VOXELS)
-                        || (load >= HIGH_LOAD_VOXELS && !cand.is_front_salient)
-                    {
-                        (
-                            SupportClass::Medium,
-                            0.36,
-                            0.15,
-                            "micro_sphere",
-                            "structural_overhang",
-                        )
-                    } else if cand.area > 3.5 && cand.is_front_salient && load < MED_LOAD_VOXELS {
-                        (
-                            SupportClass::Micro,
-                            0.22,
-                            0.10,
-                            "micro_sphere",
-                            "high_saliency_island",
-                        )
-                    } else {
-                        (
-                            SupportClass::Light,
-                            0.28,
-                            0.12,
-                            "micro_sphere",
-                            "standard_overhang",
-                        )
-                    };
+                let (class, contact_shape, zone_tag) = if cand.is_slender {
+                    (SupportClass::Micro, "micro_sphere", "slender_weapon")
+                } else if preset.estimated_mass_g >= 80.0
+                    && !cand.is_front_salient
+                    && load >= high_load_voxels
+                {
+                    (SupportClass::Heavy, "cone_60", "heavy_structural")
+                } else if (is_flat_hem && load >= med_load_voxels)
+                    || (load >= high_load_voxels && !cand.is_front_salient)
+                {
+                    (SupportClass::Medium, "micro_sphere", "structural_overhang")
+                } else if cand.area > 3.5 && cand.is_front_salient && load < med_load_voxels {
+                    (SupportClass::Micro, "micro_sphere", "high_saliency_island")
+                } else {
+                    (SupportClass::Light, "micro_sphere", "standard_overhang")
+                };
+                let (tip_diameter_mm, penetration_mm, _) = preset_class_geometry(preset, class);
 
                 let Some(neck) = find_clear_neck(
                     &collider,
@@ -820,6 +807,7 @@ pub fn generate_supports(
                 fallback_pt.y,
                 (fallback_pt.z - 1.2).max(z_base + 0.5),
             ));
+        let (fb_tip_d, fb_pen, _) = preset_class_geometry(preset, SupportClass::Anchor);
         let tip = SupportTip {
             x: round2(fallback_pt.x),
             y: round2(fallback_pt.y),
@@ -831,8 +819,8 @@ pub fn generate_supports(
             neck_y: round2(neck.y),
             neck_z: round2(neck.z),
             class: SupportClass::Anchor,
-            tip_diameter_mm: 0.50,
-            penetration_mm: 0.20,
+            tip_diameter_mm: fb_tip_d,
+            penetration_mm: fb_pen,
             contact_shape: "cone_60".to_string(),
             zone_tag: "local_minimum".to_string(),
         };
@@ -886,12 +874,12 @@ pub fn generate_supports(
         audit_remaining_risks,
     );
 
-    // Scale parent trunk shaft +4% per child branch capped at +35% (Trench Crusade spec).
+    // Scale parent trunk shaft +4% per child branch capped at +35%, scaled by preset.shaft_scale.
     for tr in &mut trunks {
         let growth = (1.0 + 0.04 * (tr.child_count.saturating_sub(1)) as f64).min(1.35);
-        let base_upper = if tr.is_anchor { 1.55 } else { 0.90 };
+        let base_upper = (if tr.is_anchor { 1.55 } else { 0.90 }) * preset.shaft_scale;
         tr.upper_diameter_mm = round2(base_upper * growth);
-        tr.lower_diameter_mm = round2((base_upper * growth * 1.15).clamp(0.95, 2.20));
+        tr.lower_diameter_mm = round2((base_upper * growth * 1.15).clamp(0.95, 2.40));
     }
 
     // Selective thin single-diagonal cross-bracing (strictly bounded inside both trunks!).
@@ -999,12 +987,19 @@ pub fn generate_supports(
             SupportClass::Heavy => counts.heavy += 1,
         }
     }
+    let tensile_safety_factor = compute_tensile_safety_factor(
+        &tips,
+        preset.tip_tensile_strength_mpa,
+        (preset.estimated_mass_g * 0.12).max(0.8),
+    );
+    counts.tensile_safety_factor = tensile_safety_factor;
     let success_pct = compute_print_success_pct(
         &islands,
         counts.anchor,
         feet.len(),
         links.len(),
         counts.audit_remaining_risks,
+        tensile_safety_factor,
         false, // exposure calibration bonus applied in plate.rs when k_macchina != 1.0
     );
     counts.success_probability_pct = success_pct;
@@ -1026,6 +1021,7 @@ pub fn generate_supports(
     GeneratedSupports {
         z_lift_mm,
         body_clearance_mm: body_clearance,
+        neck_constriction_ratio: preset.neck_constriction_ratio,
         raft: RaftGeometry {
             min_x: if r_min_x.is_finite() { round2(r_min_x) } else { 0.0 },
             max_x: if r_max_x.is_finite() { round2(r_max_x) } else { 0.0 },
@@ -1167,14 +1163,10 @@ fn route_tip_collision_free(
 ) -> Option<ChildBranch> {
     let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
     let is_anchor = tip.class == SupportClass::Anchor;
-    let branch_diam = branch_diam_override.unwrap_or(match tip.class {
-        SupportClass::Micro => 0.78,
-        SupportClass::Light => 0.90,
-        SupportClass::Medium => 1.05,
-        SupportClass::Heavy | SupportClass::Anchor => 1.45,
-    });
+    let (_, _, preset_branch_d) = preset_class_geometry(preset, tip.class);
+    let branch_diam = branch_diam_override.unwrap_or(preset_branch_d);
     let branch_r = branch_diam * 0.5;
-    let base_upper = if is_anchor { 1.55 } else { 0.90 };
+    let base_upper = (if is_anchor { 1.55 } else { 0.90 }) * preset.shaft_scale;
     let trunk_clearance = base_upper * 0.5 * 1.35 + trunk_pad;
     let branch_clearance = branch_r + branch_pad;
     let max_tan = 50.0_f64.to_radians().tan();
@@ -1378,9 +1370,9 @@ fn route_tip_dogleg_3d(
     model_center: Vec3,
 ) -> Option<ChildBranch> {
     let neck = Vec3::new(tip.neck_x, tip.neck_y, tip.neck_z);
-    let branch_diam = 0.55;
+    let branch_diam = round2((0.55 * preset.shaft_scale).clamp(0.45, 0.95));
     let branch_clearance = branch_diam * 0.5 + 0.08;
-    let base_upper = 0.90;
+    let base_upper = 0.90 * preset.shaft_scale;
     let trunk_clearance = base_upper * 0.5 * 1.35 + 0.25;
     let max_tan = 52.0_f64.to_radians().tan();
     let out_ang = (neck.y - model_center.y).atan2(neck.x - model_center.x);
@@ -1816,6 +1808,10 @@ fn audit_and_heal_layers(
                 0.35,
                 8,
             );
+            let (m_tip_d, m_pen, _) = preset_class_geometry(preset, SupportClass::Micro);
+            let audit_tip_d = round2((m_tip_d * 0.90).max(preset.min_pixel_tip_mm));
+            let audit_pen = round2((m_pen * 0.70).clamp(0.04, audit_tip_d * 0.65));
+            let audit_shaft_d = round2((0.65 * preset.shaft_scale).max(audit_tip_d * 1.45));
             let mut placed = false;
             for neck in necks {
                 let t = SupportTip {
@@ -1829,8 +1825,8 @@ fn audit_and_heal_layers(
                     neck_y: round2(neck.y),
                     neck_z: round2(neck.z),
                     class: SupportClass::Micro,
-                    tip_diameter_mm: 0.20,
-                    penetration_mm: 0.06,
+                    tip_diameter_mm: audit_tip_d,
+                    penetration_mm: audit_pen,
                     contact_shape: "micro_sphere".to_string(),
                     zone_tag: "layer_audit_fix".to_string(),
                 };
@@ -1844,7 +1840,7 @@ fn audit_and_heal_layers(
                     body_clearance,
                     body_clearance,
                     model_center,
-                    Some(0.65),
+                    Some(audit_shaft_d),
                     false,
                 )
                 .or_else(|| {
@@ -1858,7 +1854,7 @@ fn audit_and_heal_layers(
                         body_clearance,
                         0.18,
                         model_center,
-                        Some(0.65),
+                        Some(audit_shaft_d),
                         true,
                     )
                 })
@@ -1891,13 +1887,14 @@ fn audit_and_heal_layers(
 }
 
 /// Computes an honest heuristic print-success percentage (5..=99%) from remaining islands,
-/// audit residuals, anchor coverage, connected web raft integrity, and machine calibration.
+/// audit residuals, anchor coverage, connected web raft integrity, tensile safety factor, and calibration.
 pub fn compute_print_success_pct(
     islands: &[DetectedIsland],
     anchor_count: usize,
     raft_feet: usize,
     raft_links: usize,
     audit_remaining_risks: usize,
+    tensile_safety_factor: f64,
     k_macchina_calibrated: bool,
 ) -> f64 {
     let mut score = 96.0_f64;
@@ -1930,6 +1927,10 @@ pub fn compute_print_success_pct(
         score -= 8.0;
     }
 
+    if tensile_safety_factor > 0.0 && tensile_safety_factor < 2.2 {
+        score -= ((2.2 - tensile_safety_factor) * 10.0).min(18.0);
+    }
+
     if !k_macchina_calibrated {
         score -= 3.0;
     }
@@ -1946,6 +1947,7 @@ pub fn apply_calibration_to_success_score(supports: &mut GeneratedSupports, k_ma
         supports.raft.feet.len(),
         supports.raft.links.len(),
         supports.counts.audit_remaining_risks,
+        supports.counts.tensile_safety_factor,
         calibrated,
     );
     supports.counts.success_probability_pct = pct;
@@ -1996,9 +1998,22 @@ fn fallback_rescue_below_threshold(
         let neck_clr = if ultra_fine { 0.06 } else { 0.08 };
         let neck_sph = if ultra_fine { 0.10 } else { 0.14 };
         let start_off = if ultra_fine { 0.20 } else { 0.25 };
-        let tip_d = if ultra_fine { 0.16 } else { 0.20 };
-        let pen = if ultra_fine { 0.05 } else { 0.06 };
-        let shaft_d = if ultra_fine { 0.42 } else { 0.50 };
+        let (m_tip_d, m_pen, _) = preset_class_geometry(preset, SupportClass::Micro);
+        let tip_d = if ultra_fine {
+            round2((m_tip_d * 0.72).max(preset.min_pixel_tip_mm))
+        } else {
+            round2((m_tip_d * 0.90).max(preset.min_pixel_tip_mm))
+        };
+        let pen = if ultra_fine {
+            round2((m_pen * 0.50).clamp(0.04, tip_d * 0.65))
+        } else {
+            round2((m_pen * 0.65).clamp(0.04, tip_d * 0.65))
+        };
+        let shaft_d = if ultra_fine {
+            round2((0.42 * preset.shaft_scale).max(tip_d * 1.45))
+        } else {
+            round2((0.50 * preset.shaft_scale).max(tip_d * 1.45))
+        };
         let branch_pad = if ultra_fine { 0.05 } else { 0.08 };
 
         let mut healed_this_pass = 0usize;

@@ -43,10 +43,36 @@
           <div class="field">
             <label for="printer-select">Stampante</label>
             <select id="printer-select"></select>
+            <span id="printer-meta" class="meta-num field-hint">--</span>
           </div>
           <div class="field">
             <label for="resin-select">Resina</label>
+            <div id="resin-filter-bar" class="pill-bar" role="group" aria-label="Filtro categoria resina">
+              <button type="button" class="pill-btn active" data-cat="all">Tutte</button>
+              <button type="button" class="pill-btn" data-cat="standard">Normali</button>
+              <button type="button" class="pill-btn" data-cat="abs_like">ABS-Like</button>
+              <button type="button" class="pill-btn" data-cat="high_res_8k">8K</button>
+              <button type="button" class="pill-btn" data-cat="water_washable">Water</button>
+            </div>
             <select id="resin-select"></select>
+          </div>
+          <div class="field">
+            <label for="color-select">Colore attivo</label>
+            <div class="color-select-wrap">
+              <span id="color-dot" class="color-dot" aria-hidden="true"></span>
+              <select id="color-select">
+                <option value="">Default resina</option>
+                <option value="grey">Grey</option>
+                <option value="navy_grey">Navy Grey</option>
+                <option value="black">Black</option>
+                <option value="white">White</option>
+                <option value="beige">Beige / Skin</option>
+                <option value="clear">Clear / Traslucido</option>
+                <option value="translucent_green">Translucent Green</option>
+                <option value="aqua_blue">Aqua Blue</option>
+                <option value="red">Red Clay</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -129,6 +155,7 @@
             <span id="sel-model-name" class="transform-name">--</span>
             <div class="transform-actions">
               <button id="sel-orient-btn" type="button" class="hud-btn">Auto-orienta</button>
+              <button id="sel-fill-btn" type="button" class="hud-btn">Riempi piatto</button>
               <button id="sel-mirror-btn" type="button" class="hud-btn">Specchia X</button>
               <button id="sel-dup-btn" type="button" class="hud-btn">Duplica</button>
             </div>
@@ -145,6 +172,8 @@
 
         <div class="viewport-hud">
           <span id="plate-dims" class="hud-text">-- × -- × -- mm</span>
+          <span class="hud-sep" aria-hidden="true">·</span>
+          <span id="plate-capacity" class="hud-text">Capienza: --</span>
           <span class="hud-sep" aria-hidden="true">·</span>
           <span id="hud-hint" class="hud-text">Clicca un modello per selezionarlo</span>
         </div>
@@ -216,8 +245,40 @@
         </section>
 
         <section class="adv-section">
-          <h3 class="adv-title">Profilo Tilt Release e supporti</h3>
+          <h3 class="adv-title">Profilo distacco, lift bifase e supporti</h3>
           <table class="spec-table"><tbody id="adv-table-body"></tbody></table>
+          <p id="removal-protocol" class="meta-note"></p>
+        </section>
+
+        <section class="adv-section">
+          <h3 class="adv-title">Salva preset resina personalizzato</h3>
+          <div class="field-row">
+            <div class="field">
+              <label for="preset-name">Nome preset</label>
+              <input id="preset-name" type="text" placeholder="Es. Mia Miscela 80/20" />
+            </div>
+            <div class="field">
+              <label for="preset-cat">Categoria</label>
+              <select id="preset-cat">
+                <option value="standard">Normali</option>
+                <option value="abs_like">ABS-Like</option>
+                <option value="high_res_8k">8K</option>
+                <option value="water_washable">Water-Wash</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="preset-visc">Viscosità (mPa·s)</label>
+              <input id="preset-visc" type="number" min="10" max="10000" value="250" />
+            </div>
+            <div class="field">
+              <label for="preset-elong">Allungamento (%)</label>
+              <input id="preset-elong" type="number" min="1" max="200" value="20" />
+            </div>
+          </div>
+          <button id="save-preset-btn" type="button" class="btn-secondary">Salva preset resina</button>
+          <p id="preset-note" class="meta-note"></p>
         </section>
 
         <section class="adv-section">

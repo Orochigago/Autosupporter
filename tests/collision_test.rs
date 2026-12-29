@@ -61,6 +61,7 @@ fn two_tier_overhang_never_pierces_lower_geometry() {
         critical_overhang_angle_deg: 36.0,
         anchor_density: "medium".to_string(),
         suction_cup_warning: false,
+        ..Default::default()
     };
 
     let z_lift = 4.0;
@@ -222,6 +223,7 @@ fn detects_and_supports_tiny_hanging_islands_above_body() {
         critical_overhang_angle_deg: 36.0,
         anchor_density: "medium".to_string(),
         suction_cup_warning: false,
+        ..Default::default()
     };
 
     let supports = generate_supports(&mesh, &preset, 4.0);
@@ -265,6 +267,7 @@ fn elevated_second_leg_gets_structural_anchor_or_medium_and_full_penetration() {
         critical_overhang_angle_deg: 36.0,
         anchor_density: "medium".to_string(),
         suction_cup_warning: false,
+        ..Default::default()
     };
 
     let supports = generate_supports(&mesh, &preset, 5.0);

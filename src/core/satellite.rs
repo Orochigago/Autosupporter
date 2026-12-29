@@ -57,38 +57,67 @@ pub fn export_plate_for_satellite(
         "Autosupporter MSLA — Profilo per ELEGOO SatelLite\n\
 Printer: {}\n\
 Resin: {} ({:?})\n\
+Colore attivo: {:?} (k_pigment={:.2}, z_bleed_offset={:+.3} mm)\n\
 \n\
-[Esposizione & Distacco Tilt Release]\n\
-Normal exposure: {:.2} s\n\
-Bottom layers: {} @ {:.1} s\n\
+[Esposizione & Cinetica]\n\
+Normal exposure: {:.2} s (k_temp={:.2}, film_scatter={:.2})\n\
+Bottom layers: {} @ {:.1} s (burn-in {:.2} mm)\n\
 Transition layers: {}\n\
-Lift speed: {:.0} mm/min (max film: {:.0} mm/min)\n\
-Wait after retract: {:.1} s\n\
-Wait before lift: {:.1} s\n\
+Anti-Aliasing consigliato: AA {} / Grey {}%\n\
 \n\
-[Supporti Antigravity già inclusi nella mesh STL]\n\
-f_tilt={:.2}, f_eta={:.2}, f_mech={:.2}, f_mass={:.2}\n\
+[Distacco Bifase & Tempi]\n\
+Stage 1 lift: {:.2} mm @ {:.0} mm/min (max film: {:.0} mm/min)\n\
+Stage 2 lift: {:.2} mm @ {:.0} mm/min (totale: {:.2} mm)\n\
+Retract speed: {:.0} mm/min\n\
+Wait after retract: {:.1} s | Wait before lift: {:.1} s\n\
+\n\
+[Supporti Fisico-Meccanici già inclusi nella mesh STL]\n\
+f_peel={:.2}, f_eta={:.2}, f_mech={:.2}, f_mass={:.2}\n\
+tip_scale={:.2} | min_pixel_tip={:.2} mm | shaft_scale={:.2}\n\
+Strozzatura breakaway neck: {:.2}×\n\
 Body clearance: {:.2} mm | Critical angle: {:.0}°\n\
 \n\
+[Protocollo Rimozione]\n\
+{}\n\
+\n\
 [Nota operativa]\n\
-Non rigenerare i supporti in SatelLite: la mesh contiene già modello orientato, alberi parent-child, bracing sottile e skate raft 45°.\n",
+Non rigenerare i supporti in SatelLite: la mesh contiene già modello orientato, alberi parent-child, bracing sottile e lattice raft {:.1} mm.\n",
         tri.printer_id,
         tri.resin_id,
         tri.resin_confidence_tier,
+        tri.exposure.color_used,
+        tri.exposure.k_pigment,
+        tri.supports.z_bleed_offset_mm,
         tri.exposure.normal_exposure_s,
+        tri.exposure.temp_kinetic_factor,
+        tri.exposure.film_scatter_factor,
         tri.peel_thermal.bottom_layers,
         tri.peel_thermal.bottom_exposure_s,
+        tri.peel_thermal.burn_in_thickness_mm,
         tri.peel_thermal.transition_layers,
+        tri.exposure.recommended_aa_level,
+        tri.exposure.recommended_aa_grey_pct,
+        tri.peel_thermal.lift_distance_stage1_mm,
         tri.peel_thermal.lift_speed_mm_min,
         tri.peel_thermal.film_max_lift_speed_mm_min,
+        tri.peel_thermal.lift_distance_stage2_mm,
+        tri.peel_thermal.lift_speed_stage2_mm_min,
+        tri.peel_thermal.total_lift_distance_mm,
+        tri.peel_thermal.retract_speed_mm_min,
         tri.peel_thermal.wait_after_retract_s,
         tri.peel_thermal.wait_before_lift_s,
         tri.supports.f_tilt,
         tri.supports.f_eta,
         tri.supports.f_mech,
         tri.supports.f_mass,
+        tri.supports.tip_scale,
+        tri.supports.min_pixel_tip_mm,
+        tri.supports.shaft_scale,
+        tri.supports.neck_constriction_ratio,
         tri.supports.body_clearance_mm,
         tri.supports.critical_overhang_angle_deg,
+        tri.supports.removal_protocol,
+        tri.supports.raft_thickness_mm,
     );
     fs::write(&profile_path, profile_txt)?;
 

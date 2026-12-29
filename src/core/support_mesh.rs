@@ -188,11 +188,12 @@ pub fn build_supported_model_mesh(
         );
         let r_shaft = br.diameter_mm * 0.5;
         let r_tip = tip.tip_diameter_mm * 0.5;
+        let breakaway = supports.neck_constriction_ratio.clamp(0.50, 0.72);
         let neck_ratio = match tip.class {
             crate::core::supports::SupportClass::Anchor
             | crate::core::supports::SupportClass::Heavy
-            | crate::core::supports::SupportClass::Medium => 0.72,
-            _ => 0.65,
+            | crate::core::supports::SupportClass::Medium => (breakaway + 0.07).min(0.75),
+            _ => breakaway,
         };
 
         if let (Some(mx), Some(my), Some(mz)) = (br.mid_x, br.mid_y, br.mid_z) {

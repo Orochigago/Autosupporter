@@ -18,9 +18,10 @@ fn test_app(tag: &str) -> axum::Router {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let plate = PlateStore::load(&tmp_dir).expect("plate store init");
     let state = AppState {
-        engine: Arc::new(TriangulationEngine::new(db)),
+        engine: Arc::new(std::sync::RwLock::new(TriangulationEngine::new(db))),
         calibrations: Arc::new(Mutex::new(HashMap::new())),
         plate: Arc::new(Mutex::new(plate)),
+        data_dir: tmp_dir.clone(),
         exports_dir: tmp_dir.join("exports"),
     };
     build_router(state, root.join("web"))
@@ -70,8 +71,8 @@ async fn health_and_catalog_endpoints_return_ok() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["printers_count"], 3);
-    assert_eq!(json["resins_count"], 1);
+    assert_eq!(json["printers_count"], 25);
+    assert_eq!(json["resins_count"], 36);
 }
 
 #[tokio::test]
@@ -236,4 +237,90 @@ async fn plate_upload_orient_support_and_delete_flow() {
     let del_payload: serde_json::Value =
         serde_json::from_slice(&del_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(del_payload["plate"]["models"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn plate_capacity_scales_across_printers_and_user_preset_saves() {
+    let app = test_app("capacity");
+    let stl = cube_ascii_stl(30.0);
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/plate/models?name=mini.stl")
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(stl))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::OK);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&up.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let cap_12k = up_json["plate"]["capacity"]["max_supported_miniatures"]
+        .as_u64()
+        .unwrap();
+
+    // Switch to Jupiter SE (277.85 x 156.26 mm) -> larger capacity
+    let set_jup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/plate/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"printer_id":"elegoo_jupiter_se_6k","resin_id":"anycubic_water_wash_abs_like_3_0","ambient_temp_c":22.0,"layer_height_mm":0.05,"k_macchina":1.0,"vat_preheated":false,"auto_orient":true,"auto_supports":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_jup.status(), StatusCode::OK);
+    let jup_json: serde_json::Value =
+        serde_json::from_slice(&set_jup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let cap_jup = jup_json["plate"]["capacity"]["max_supported_miniatures"]
+        .as_u64()
+        .unwrap();
+
+    // Switch to Prusa SL1S (127 x 80 mm) -> smaller capacity
+    let set_sl1s = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/plate/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"printer_id":"prusa_sl1s_speed","resin_id":"anycubic_water_wash_abs_like_3_0","ambient_temp_c":22.0,"layer_height_mm":0.05,"k_macchina":1.0,"vat_preheated":false,"auto_orient":true,"auto_supports":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_sl1s.status(), StatusCode::OK);
+    let sl1s_json: serde_json::Value =
+        serde_json::from_slice(&set_sl1s.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let cap_sl1s = sl1s_json["plate"]["capacity"]["max_supported_miniatures"]
+        .as_u64()
+        .unwrap();
+
+    assert!(cap_jup > cap_12k && cap_12k > cap_sl1s, "cap_jup={cap_jup}, cap_12k={cap_12k}, cap_sl1s={cap_sl1s}");
+
+    // Save custom user resin preset
+    let preset_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/presets/resins")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"id":"user_test_blend","name":"User Test Blend","category":"abs_like","color":"grey","confidence_tier":"estimated","resin_class":"abs_like","liquid_density_g_cm3":1.1,"solid_density_g_cm3":1.16,"viscosity_25c_mpa_s":250.0,"shore_hardness":"82D","pigment_factor_default":1.0,"estimated_fields":[],"hardware_todos":[]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preset_res.status(), StatusCode::OK);
 }
