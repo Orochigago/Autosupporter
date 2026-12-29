@@ -54,6 +54,7 @@ pub enum ResinColor {
     NavyGrey,
     Black,
     White,
+    WhiteSmoke,
     Beige,
     Clear,
     TranslucentGreen,
@@ -100,6 +101,13 @@ impl ResinColor {
                 dp_color_scale: 0.96,
                 bottom_color_factor: 1.08,
                 z_bleed_offset_mm: -0.010,
+            },
+            ResinColor::WhiteSmoke => ColorOpticalProfile {
+                hex: "#dcdedf",
+                k_pigment: 1.06,
+                dp_color_scale: 0.97,
+                bottom_color_factor: 1.04,
+                z_bleed_offset_mm: -0.005,
             },
             ResinColor::Beige => ColorOpticalProfile {
                 hex: "#dfc09f",

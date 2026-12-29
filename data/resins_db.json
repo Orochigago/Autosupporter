@@ -498,6 +498,34 @@
       "hardware_todos": []
     },
     {
+      "id": "elegoo_8k_abs_like_3_0_white_smoke",
+      "name": "Elegoo 8K ABS-Like 3.0 (White Smoke)",
+      "brand": "Elegoo",
+      "category": "high_res_8k",
+      "tags": ["high_res_8k", "abs_like"],
+      "color": "white_smoke",
+      "color_hex": "#dcdedf",
+      "confidence_tier": "vendor_tds",
+      "resin_class": "high_detail",
+      "is_water_wash": false,
+      "liquid_density_g_cm3": 1.10,
+      "solid_density_g_cm3": 1.18,
+      "viscosity_25c_mpa_s": 325.0,
+      "viscosity_range_mpa_s": [250.0, 400.0],
+      "shore_hardness": "80-85D",
+      "tensile_mpa": 45.6,
+      "elongation_pct": 11.5,
+      "hdt_045mpa_c": null,
+      "shrinkage_pct_range": [3.5, 4.5],
+      "ec_mj_cm2": null,
+      "dp_um": null,
+      "pigment_factor_default": 1.06,
+      "estimated_fields": ["ec_mj_cm2", "dp_um", "pigment_factor_default"],
+      "hardware_todos": [
+        "TODO(hw): run Cones of Calibration on White Smoke to tune k_macchina (baseline 2.5-3.0 s on Saturn 4 Ultra)"
+      ]
+    },
+    {
       "id": "elegoo_8k_standard_space_grey",
       "name": "Elegoo 8K Standard (Space Grey)",
       "brand": "Elegoo",

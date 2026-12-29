@@ -72,7 +72,7 @@ async fn health_and_catalog_endpoints_return_ok() {
     let body = res.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["printers_count"], 25);
-    assert_eq!(json["resins_count"], 36);
+    assert_eq!(json["resins_count"], 37);
 }
 
 #[tokio::test]

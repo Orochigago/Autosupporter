@@ -27,7 +27,7 @@ fn cli_list_returns_printers_and_resins() {
     assert!(out.status.success());
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["printers"].as_array().unwrap().len(), 25);
-    assert_eq!(json["resins"].as_array().unwrap().len(), 36);
+    assert_eq!(json["resins"].as_array().unwrap().len(), 37);
 }
 
 #[test]

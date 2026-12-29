@@ -220,3 +220,22 @@ fn large_6k_fep_vertical_lift_vs_16k_tilt_release_enforce_pixel_floor_and_lift()
     assert!(r_jup.peel_thermal.bottom_exposure_s > r_s4u.peel_thermal.bottom_exposure_s);
     assert!(r_jup.supports.f_tilt > r_s4u.supports.f_tilt);
 }
+
+#[test]
+fn elegoo_8k_abs_like_3_0_white_smoke_triangulates_within_vendor_window() {
+    let engine = load_engine();
+    let mut req = sample_req("elegoo_saturn_4_ultra_12k", 22.0, false, false);
+    req.resin_id = "elegoo_8k_abs_like_3_0_white_smoke".to_string();
+    req.k_macchina = 1.0;
+    let res = engine.triangulate(&req).expect("Elegoo 8K ABS-Like 3.0 White Smoke");
+    assert!(
+        (2.1..=3.0).contains(&res.exposure.normal_exposure_s),
+        "exposure {} s outside Elegoo Saturn 4U baseline",
+        res.exposure.normal_exposure_s
+    );
+    assert_eq!(res.exposure.color_used, ResinColor::WhiteSmoke);
+    assert!((res.exposure.k_pigment - 1.06).abs() < 1e-6);
+    assert!((res.supports.neck_constriction_ratio - 0.55).abs() < 1e-6);
+    assert!((res.supports.z_bleed_offset_mm - (-0.005)).abs() < 1e-6);
+    assert!((res.supports.tip_tensile_strength_mpa - 45.6).abs() < 1e-6);
+}

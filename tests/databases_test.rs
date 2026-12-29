@@ -12,7 +12,8 @@ fn data_dir() -> PathBuf {
 fn loads_initial_printers_and_resin_databases() {
     let db = DatabaseRegistry::load_from_dir(data_dir()).expect("databases should load");
     assert_eq!(db.printers.len(), 25);
-    assert_eq!(db.resins.len(), 36);
+    assert_eq!(db.resins.len(), 37);
+    assert!(db.find_resin("elegoo_8k_abs_like_3_0_white_smoke").is_some());
     assert!(db.find_printer("elegoo_saturn_4_ultra_12k").is_some());
     assert!(db.find_printer("uniformation_gk3_ultra_16k").is_some());
     assert!(db.find_printer("prusa_sl1s_speed").is_some());
@@ -53,6 +54,7 @@ fn loads_initial_printers_and_resin_databases() {
         ResinColor::NavyGrey,
         ResinColor::Black,
         ResinColor::White,
+        ResinColor::WhiteSmoke,
         ResinColor::Beige,
         ResinColor::Clear,
         ResinColor::TranslucentGreen,

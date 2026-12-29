@@ -7,6 +7,7 @@ const COLOR_HEX = {
   navy_grey: "#485366",
   black: "#1e2024",
   white: "#ebeef2",
+  white_smoke: "#dcdedf",
   beige: "#dfc09f",
   clear: "#cbe7ff",
   translucent_green: "#2cb696",
