@@ -20,6 +20,7 @@ const state = {
   resins: [],
   resinCategory: "all",
   arrangeAnchor: "center",
+  arrangeRaftMode: "individual",
   plate: null,
   selectedId: null,
   tool: "orbit", // "orbit" | "move"
@@ -60,7 +61,7 @@ const els = {
   arrangeBtn: document.getElementById("arrange-btn"),
   arrangePopover: document.getElementById("arrange-popover"),
   arrangeAnchorBar: document.getElementById("arrange-anchor-bar"),
-  unifiedRaftToggle: document.getElementById("unified-raft-toggle"),
+  arrangeRaftBar: document.getElementById("arrange-raft-bar"),
   unifiedRaftList: document.getElementById("unified-raft-list"),
   arrangeError: document.getElementById("arrange-error"),
   arrangeCancelBtn: document.getElementById("arrange-cancel-btn"),
@@ -1072,7 +1073,9 @@ function setArrangeOpen(open) {
   els.arrangeError.hidden = true;
   if (open) {
     updateUnifiedRaftChecklist();
-    els.unifiedRaftList.hidden = !els.unifiedRaftToggle.checked;
+    // Show unified raft list only when "unified" mode is selected
+    const isUnified = state.arrangeRaftMode === "unified";
+    els.unifiedRaftList.hidden = !isUnified;
   }
 }
 
@@ -1080,7 +1083,7 @@ async function arrangePlate() {
   els.arrangeError.hidden = true;
   showError("");
   let unifiedIds = null;
-  if (els.unifiedRaftToggle.checked) {
+  if (state.arrangeRaftMode === "unified") {
     unifiedIds = [...els.unifiedRaftList.querySelectorAll("input:checked")].map((el) => el.value);
     if (unifiedIds.length < 2) {
       els.arrangeError.textContent = "Seleziona almeno 2 modelli per creare una zattera unica.";
@@ -1095,18 +1098,25 @@ async function arrangePlate() {
       body: JSON.stringify({
         anchor: state.arrangeAnchor,
         unified_raft_model_ids: unifiedIds,
+        raft_mode: state.arrangeRaftMode,
       }),
     });
     setArrangeOpen(false);
     renderPlate(resp, true);
     const outside = resp.plate.models.filter((m) => !m.in_bounds).length;
-    showStatus(
-      unifiedIds
-        ? `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`
-        : outside > 0
-          ? `Auto-disponi completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
-          : "Auto-disponi completato senza collisioni.",
-    );
+    let statusMsg;
+    if (state.arrangeRaftMode === "unified") {
+      statusMsg = `Auto-disponi completato con zattera unica (${unifiedIds.length} modelli collegati).`;
+    } else if (state.arrangeRaftMode === "grid") {
+      statusMsg = outside > 0
+        ? `Auto-disponi (griglia) completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
+        : "Auto-disponi (griglia) completato senza collisioni.";
+    } else {
+      statusMsg = outside > 0
+        ? `Auto-disponi completato: ${outside} modelli fuori area utile, parcheggiati davanti al piatto.`
+        : "Auto-disponi completato senza collisioni.";
+    }
+    showStatus(statusMsg);
   } catch (err) {
     els.arrangeError.textContent = err.message;
     els.arrangeError.hidden = false;
@@ -1266,9 +1276,17 @@ async function init() {
   els.arrangeBtn.addEventListener("click", () => setArrangeOpen(els.arrangePopover.hidden));
   els.arrangeCancelBtn.addEventListener("click", () => setArrangeOpen(false));
   els.arrangeApplyBtn.addEventListener("click", arrangePlate);
-  els.unifiedRaftToggle.addEventListener("change", () => {
-    els.unifiedRaftList.hidden = !els.unifiedRaftToggle.checked;
-  });
+  for (const btn of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
+    btn.addEventListener("click", () => {
+      state.arrangeRaftMode = btn.dataset.raft;
+      for (const b of els.arrangeRaftBar.querySelectorAll(".pill-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+      // Update unified raft list visibility immediately
+      const isUnified = state.arrangeRaftMode === "unified";
+      els.unifiedRaftList.hidden = !isUnified;
+    });
+  }
   for (const btn of els.arrangeAnchorBar.querySelectorAll(".pill-btn")) {
     btn.addEventListener("click", () => {
       state.arrangeAnchor = btn.dataset.anchor;

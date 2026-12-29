@@ -21,6 +21,15 @@ use crate::core::supports::{
     DEFAULT_RAFT_CLEARANCE_MM, MULTI_PLATE_RAFT_CLEARANCE_MM,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaftMode {
+    #[default]
+    Individual,
+    Unified,
+    Grid,
+}
+
 const INTER_MODEL_GAP_MM: f64 = 2.0;
 const UNIFIED_RAFT_GAP_MM: f64 = 0.8;
 const PROJECTED_RAFT_MARGIN_MM: f64 = 2.5;
@@ -191,6 +200,8 @@ pub struct PlateState {
     pub unified_raft_model_ids: Vec<String>,
     #[serde(default)]
     pub shared_raft_links: Vec<RaftLink>,
+    #[serde(default)]
+    pub raft_mode: RaftMode,
 }
 
 impl Default for PlateState {
@@ -203,6 +214,7 @@ impl Default for PlateState {
             capacity: PlateCapacity::default(),
             unified_raft_model_ids: Vec::new(),
             shared_raft_links: Vec::new(),
+            raft_mode: RaftMode::default(),
         }
     }
 }
@@ -210,7 +222,7 @@ impl Default for PlateState {
 pub struct PlateStore {
     state_path: PathBuf,
     calibrations_path: PathBuf,
-    uploads_dir: PathBuf,
+    pub uploads_dir: PathBuf,
     pub state: PlateState,
     calibrations: HashMap<String, CalibrationState>,
 }
@@ -555,20 +567,22 @@ impl PlateStore {
     }
 
     pub fn arrange_plate(&mut self, engine: &TriangulationEngine) -> Result<(), PlateError> {
-        self.arrange_plate_with_options(ArrangeAnchor::Center, None, engine)
+        self.arrange_plate_with_options(ArrangeAnchor::Center, None, RaftMode::default(), engine)
     }
 
     /// Strict collision-free 2D arrangement for supported models:
     /// - Uses exact asymmetric bounds of model + supports + raft so neither models nor supports collide.
     /// - Places the packed block at `Center`, `Side`, or `Corner`.
-    /// - If `unified_raft_ids` has >= 2 models, packs them tightly (`0.8 mm` gap) and unites their
+    /// - If `raft_mode == Unified` and `unified_raft_ids` has >= 2 models, packs them tightly (`0.8 mm` gap) and unites their
     ///   rafts with shared beveled bridge links (`shared_raft_links`).
+    /// - If `raft_mode == Grid`, arranges models in a regular grid (rows x cols) with uniform spacing.
     /// - On overflow beyond the usable plate area: unified rafts cancel with `Err` (they must stay
     ///   contiguous); otherwise keeps the fitting rows and parks the excess outside the front edge.
     pub fn arrange_plate_with_options(
         &mut self,
         anchor: ArrangeAnchor,
         unified_raft_ids: Option<Vec<String>>,
+        raft_mode: RaftMode,
         engine: &TriangulationEngine,
     ) -> Result<(), PlateError> {
         if self.state.models.is_empty() {
@@ -582,6 +596,103 @@ impl PlateStore {
         let usable_w = (printer.build_volume_mm.x - 2.0 * printer.safe_margin_mm).max(10.0);
         let usable_d = (printer.build_volume_mm.y - 2.0 * printer.safe_margin_mm).max(10.0);
 
+        // Grid mode: regular rows x cols layout
+        if matches!(raft_mode, RaftMode::Grid) {
+            self.state.raft_mode = RaftMode::Grid;
+            return self.arrange_grid(anchor, usable_w, usable_d, engine);
+        }
+
+        // Unified raft mode: uses unified_raft_ids
+        if matches!(raft_mode, RaftMode::Unified) {
+            self.state.raft_mode = RaftMode::Unified;
+            return self.arrange_unified(anchor, unified_raft_ids, usable_w, usable_d, engine);
+        }
+
+        // Individual mode (default): standard shelf packing
+        self.state.raft_mode = RaftMode::Individual;
+        self.arrange_individual(anchor, usable_w, usable_d, engine)
+    }
+
+    /// Grid arrangement: models in regular rows x cols with uniform spacing.
+    fn arrange_grid(
+        &mut self,
+        anchor: ArrangeAnchor,
+        usable_w: f64,
+        usable_d: f64,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        let count = self.state.models.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 {
+            self.state.models[0].offset_x_mm = 0.0;
+            self.state.models[0].offset_y_mm = 0.0;
+            self.state.unified_raft_model_ids.clear();
+            self.state.shared_raft_links.clear();
+            self.refresh_capacity_and_collisions(engine);
+            self.save()?;
+            return Ok(());
+        }
+
+        // Compute grid dimensions: aim for square-ish grid
+        let cols = (count as f64).sqrt().ceil() as usize;
+        let rows = (count + cols - 1) / cols;
+
+        // Compute max footprint per cell
+        let mut max_w = 0.0_f64;
+        let mut max_d = 0.0_f64;
+        for m in &self.state.models {
+            let (w, d) = model_footprint(m);
+            max_w = max_w.max(w);
+            max_d = max_d.max(d);
+        }
+
+        // Cell size includes gap
+        let cell_w = max_w + INTER_MODEL_GAP_MM;
+        let cell_d = max_d + INTER_MODEL_GAP_MM;
+
+        let grid_w = cell_w * cols as f64 - INTER_MODEL_GAP_MM;
+        let grid_d = cell_d * rows as f64 - INTER_MODEL_GAP_MM;
+
+        // Check overflow
+        if grid_w > usable_w + 0.05 || grid_d > usable_d + 0.05 {
+            // Try to fit by reducing to Individual arrangement
+            return self.arrange_individual(anchor, usable_w, usable_d, engine);
+        }
+
+        // Origin based on anchor
+        let (origin_x, origin_y) = match anchor {
+            ArrangeAnchor::Center => (-grid_w * 0.5, grid_d * 0.5),
+            ArrangeAnchor::Side => (-usable_w * 0.5, grid_d * 0.5),
+            ArrangeAnchor::Corner => (-usable_w * 0.5, -usable_d * 0.5 + grid_d),
+        };
+
+        // Place models in grid order
+        for (idx, m) in self.state.models.iter_mut().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let (cx, cy) = model_footprint_center(m);
+            m.offset_x_mm = round2(origin_x + col as f64 * cell_w + max_w * 0.5 - cx);
+            m.offset_y_mm = round2(origin_y - row as f64 * cell_d - max_d * 0.5 - cy);
+        }
+
+        self.state.unified_raft_model_ids.clear();
+        self.state.shared_raft_links.clear();
+        self.refresh_capacity_and_collisions(engine);
+        self.save()?;
+        Ok(())
+    }
+
+    /// Unified raft arrangement: selected models packed tightly with shared raft links.
+    fn arrange_unified(
+        &mut self,
+        anchor: ArrangeAnchor,
+        unified_raft_ids: Option<Vec<String>>,
+        usable_w: f64,
+        usable_d: f64,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
         let merge_set: Vec<usize> = match unified_raft_ids {
             Some(ids) if ids.len() >= 2 => self
                 .state
@@ -751,7 +862,9 @@ impl PlateStore {
                 .sum::<f64>()
                 + gap * (overflow_items.len().saturating_sub(1) as f64);
             let mut cursor_x = -ov_w * 0.5;
-            let ov_top = -printer.build_volume_mm.y * 0.5 - 24.0;
+            let ov_top = -engine.db().find_printer(&self.state.settings.printer_id)
+                .map(|p| p.build_volume_mm.y * 0.5 + 24.0)
+                .unwrap_or(100.0);
             for (idx, min_x, max_x, min_y, max_y) in overflow_items {
                 let w = (max_x - min_x).max(0.5);
                 let d = (max_y - min_y).max(0.5);
@@ -781,6 +894,134 @@ impl PlateStore {
             self.state.shared_raft_links.clear();
         }
 
+        self.refresh_capacity_and_collisions(engine);
+        self.save()?;
+        Ok(())
+    }
+
+    /// Individual arrangement: standard shelf packing (original behavior).
+    fn arrange_individual(
+        &mut self,
+        anchor: ArrangeAnchor,
+        usable_w: f64,
+        usable_d: f64,
+        engine: &TriangulationEngine,
+    ) -> Result<(), PlateError> {
+        let count = self.state.models.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 {
+            self.state.models[0].offset_x_mm = 0.0;
+            self.state.models[0].offset_y_mm = 0.0;
+            self.state.unified_raft_model_ids.clear();
+            self.state.shared_raft_links.clear();
+            self.refresh_capacity_and_collisions(engine);
+            self.save()?;
+            return Ok(());
+        }
+
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by(|&a, &b| {
+            let da = model_footprint(&self.state.models[a]).1;
+            let db = model_footprint(&self.state.models[b]).1;
+            db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut rows: Vec<(f64, Vec<(usize, f64, f64)>)> = Vec::new();
+        let mut curr_row: Vec<(usize, f64, f64)> = Vec::new();
+        let mut curr_w = 0.0_f64;
+        let mut curr_h = 0.0_f64;
+
+        for idx in order {
+            let (w, d) = model_footprint(&self.state.models[idx]);
+            let need_w = if curr_row.is_empty() {
+                w
+            } else {
+                curr_w + INTER_MODEL_GAP_MM + w
+            };
+            let need_h = if curr_row.is_empty() {
+                d
+            } else {
+                curr_h.max(d)
+            };
+            if !curr_row.is_empty() && (need_w > usable_w || need_h > usable_d) {
+                rows.push((curr_h, std::mem::take(&mut curr_row)));
+                curr_w = w;
+                curr_h = d;
+                curr_row.push((idx, w, d));
+            } else {
+                curr_w = need_w;
+                curr_h = need_h;
+                curr_row.push((idx, w, d));
+            }
+        }
+        if !curr_row.is_empty() {
+            rows.push((curr_h, curr_row));
+        }
+
+        // Split rows into fitting vs overflow rows against usable_d
+        let mut fitting_rows = Vec::new();
+        let mut overflow_items = Vec::new();
+        let mut used_d = 0.0_f64;
+        for (rh, items) in rows {
+            let next_d = if fitting_rows.is_empty() {
+                rh
+            } else {
+                used_d + INTER_MODEL_GAP_MM + rh
+            };
+            if fitting_rows.is_empty() && items.len() == 1 && items[0].1 <= usable_w && items[0].2 <= usable_d {
+                used_d = rh;
+                fitting_rows.push((rh, items));
+            } else if next_d <= usable_d && items.iter().all(|it| it.1 <= usable_w) {
+                used_d = next_d;
+                fitting_rows.push((rh, items));
+            } else {
+                overflow_items.extend(items);
+            }
+        }
+
+        let mut cursor_y = match anchor {
+            ArrangeAnchor::Center | ArrangeAnchor::Side => used_d * 0.5,
+            ArrangeAnchor::Corner => -usable_d * 0.5 + used_d,
+        };
+        for (rh, items) in fitting_rows {
+            let row_w: f64 = items.iter().map(|it| it.1).sum::<f64>()
+                + INTER_MODEL_GAP_MM * (items.len().saturating_sub(1) as f64);
+            let mut cursor_x = match anchor {
+                ArrangeAnchor::Center => -row_w * 0.5,
+                ArrangeAnchor::Side | ArrangeAnchor::Corner => -usable_w * 0.5,
+            };
+            let center_y = cursor_y - rh * 0.5;
+            for (idx, w, _) in items {
+                let (cx, cy) = model_footprint_center(&self.state.models[idx]);
+                let m = &mut self.state.models[idx];
+                m.offset_x_mm = round2(cursor_x + w * 0.5 - cx);
+                m.offset_y_mm = round2(center_y - cy);
+                cursor_x += w + INTER_MODEL_GAP_MM;
+            }
+            cursor_y -= rh + INTER_MODEL_GAP_MM;
+        }
+
+        // Place any overflow items neatly outside the front (-Y) edge of the plate
+        if !overflow_items.is_empty() {
+            let ov_w: f64 = overflow_items.iter().map(|it| it.1).sum::<f64>()
+                + INTER_MODEL_GAP_MM * (overflow_items.len().saturating_sub(1) as f64);
+            let mut cursor_x = -ov_w * 0.5;
+            let ov_top = -engine.db().find_printer(&self.state.settings.printer_id)
+                .map(|p| p.build_volume_mm.y * 0.5 + 24.0)
+                .unwrap_or(100.0);
+            for (idx, w, d) in overflow_items {
+                let (cx, cy) = model_footprint_center(&self.state.models[idx]);
+                let m = &mut self.state.models[idx];
+                m.offset_x_mm = round2(cursor_x + w * 0.5 - cx);
+                m.offset_y_mm = round2(ov_top - d * 0.5 - cy);
+                cursor_x += w + INTER_MODEL_GAP_MM;
+            }
+        }
+
+        self.state.unified_raft_model_ids.clear();
+        self.state.shared_raft_links.clear();
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
         Ok(())
@@ -869,14 +1110,19 @@ impl PlateStore {
             } else {
                 curr_w + INTER_MODEL_GAP_MM + w
             };
-            if !curr_row.is_empty() && need_w > usable_w {
+            let need_h = if curr_row.is_empty() {
+                d
+            } else {
+                curr_h.max(d)
+            };
+            if !curr_row.is_empty() && (need_w > usable_w || need_h > usable_d) {
                 rows.push((curr_h, std::mem::take(&mut curr_row)));
                 curr_w = w;
                 curr_h = d;
                 curr_row.push((idx, w, d));
             } else {
                 curr_w = need_w;
-                curr_h = curr_h.max(d);
+                curr_h = need_h;
                 curr_row.push((idx, w, d));
             }
         }

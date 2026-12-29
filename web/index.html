@@ -158,10 +158,12 @@
             <button type="button" class="pill-btn" data-anchor="side">Di lato</button>
             <button type="button" class="pill-btn" data-anchor="corner">In un angolo</button>
           </div>
-          <label class="toggle-row" for="unified-raft-toggle" style="margin-top: 6px;">
-            <input id="unified-raft-toggle" type="checkbox" />
-            <span>Zattera unica (accorpa e collega)</span>
-          </label>
+          <div class="arrange-title" style="margin-top: 10px;">Modalità zattera</div>
+          <div class="pill-bar" id="arrange-raft-bar">
+            <button type="button" class="pill-btn active" data-raft="individual">Individuali</button>
+            <button type="button" class="pill-btn" data-raft="grid">Griglia quadrata</button>
+            <button type="button" class="pill-btn" data-raft="unified">Unica</button>
+          </div>
           <div id="unified-raft-list" class="unified-raft-list" hidden></div>
           <div id="arrange-error" class="inline-error" role="alert" hidden></div>
           <div class="arrange-actions">

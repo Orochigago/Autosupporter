@@ -15,9 +15,9 @@ use crate::core::calibration::{apply_feedback, CalibrationAdjustment, Calibratio
 use crate::core::engine::{EngineError, TriangulationEngine};
 use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, TriangulationResult};
 use crate::core::plate::{
-    ArrangeAnchor, ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore,
+    ArrangeAnchor, ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore, RaftMode,
 };
-use crate::core::satellite::{export_plate_for_satellite, SatelliteExportReport};
+use crate::core::satellite::{export_plate_for_satellite, export_plate_for_satellite_zip, SatelliteExportReport};
 use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
@@ -117,6 +117,8 @@ pub struct ArrangeRequest {
     pub anchor: ArrangeAnchor,
     #[serde(default)]
     pub unified_raft_model_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub raft_mode: RaftMode,
 }
 
 fn default_true() -> bool {
@@ -488,6 +490,19 @@ async fn arrange_plate(
     };
     let plate_arc = state.plate.clone();
     let engine_arc = state.engine.clone();
+
+    // Backward compatibility: if unified_raft_model_ids is provided with ≥2 models,
+    // automatically use Unified raft mode (for legacy clients/tests)
+    let effective_raft_mode = if let Some(ref ids) = req.unified_raft_model_ids {
+        if ids.len() >= 2 {
+            RaftMode::Unified
+        } else {
+            req.raft_mode
+        }
+    } else {
+        req.raft_mode
+    };
+
     let plate_state = tokio::task::spawn_blocking(move || -> Result<PlateState, ApiError> {
         let eng = engine_arc
             .read()
@@ -496,7 +511,7 @@ async fn arrange_plate(
             .lock()
             .map_err(|_| lock_err("plate state lock poisoned"))?;
         store
-            .arrange_plate_with_options(req.anchor, req.unified_raft_model_ids, &eng)
+            .arrange_plate_with_options(req.anchor, req.unified_raft_model_ids, effective_raft_mode, &eng)
             .map_err(map_plate_err)?;
         Ok(store.state.clone())
     })
@@ -697,18 +712,33 @@ async fn open_satellite(
     let launch = req.launch;
 
     let report = tokio::task::spawn_blocking(move || -> Result<SatelliteExportReport, ApiError> {
-        let (mesh, tri) = {
-            let store = plate_arc
-                .lock()
-                .map_err(|_| lock_err("plate state lock poisoned"))?;
-            store.build_supported_plate_mesh().map_err(map_plate_err)?
-        };
-        export_plate_for_satellite(&mesh, &exports_dir, &tri, launch).map_err(|e| ApiError {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            code: "SATELLITE_ERROR",
-            message: e.to_string(),
-            details: None,
-        })
+        let store = plate_arc
+            .lock()
+            .map_err(|_| lock_err("plate state lock poisoned"))?;
+
+        // If unified raft is active, export single fused STL; otherwise export ZIP with separate models
+        if !store.state.unified_raft_model_ids.is_empty() {
+            let (mesh, tri) = store.build_supported_plate_mesh().map_err(map_plate_err)?;
+            export_plate_for_satellite(&mesh, &exports_dir, &tri, launch).map_err(|e| ApiError {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "SATELLITE_ERROR",
+                message: e.to_string(),
+                details: None,
+            })
+        } else {
+            let tri = store
+                .state
+                .last_triangulation
+                .clone()
+                .ok_or_else(|| PlateError::EmptyPlate)
+                .map_err(map_plate_err)?;
+            export_plate_for_satellite_zip(&store, &exports_dir, &tri, launch).map_err(|e| ApiError {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "SATELLITE_ERROR",
+                message: e.to_string(),
+                details: None,
+            })
+        }
     })
     .await
     .map_err(|e| ApiError {
