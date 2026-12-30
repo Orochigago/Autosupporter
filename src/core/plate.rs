@@ -614,6 +614,11 @@ impl PlateStore {
     }
 
     /// Grid arrangement: models in regular rows x cols with uniform spacing.
+    ///
+    /// Also builds a physical grid raft (pallet style): one horizontal slat per row
+    /// spanning the full grid width and one vertical slat per column spanning the full
+    /// grid depth. The slats cross under every model footprint, so all individual rafts
+    /// are welded into a single lattice exported as one fused plate.
     fn arrange_grid(
         &mut self,
         anchor: ArrangeAnchor,
@@ -677,8 +682,35 @@ impl PlateStore {
             m.offset_y_mm = round2(origin_y - row as f64 * cell_d - max_d * 0.5 - cy);
         }
 
-        self.state.unified_raft_model_ids.clear();
-        self.state.shared_raft_links.clear();
+        // Physical grid raft: horizontal slats (one per row, full grid width) and
+        // vertical slats (one per column, full grid depth) crossing under the model
+        // centers, forming a pallet-like lattice that connects every model together.
+        const GRID_SLAT_WIDTH_MM: f64 = 2.0;
+        let mut grid_links: Vec<RaftLink> = Vec::with_capacity(rows + cols);
+        for row in 0..rows {
+            let y = round2(origin_y - row as f64 * cell_d - max_d * 0.5);
+            grid_links.push(RaftLink {
+                x1: round2(origin_x),
+                y1: y,
+                x2: round2(origin_x + grid_w),
+                y2: y,
+                width_mm: GRID_SLAT_WIDTH_MM,
+            });
+        }
+        for col in 0..cols {
+            let x = round2(origin_x + col as f64 * cell_w + max_w * 0.5);
+            grid_links.push(RaftLink {
+                x1: x,
+                y1: round2(origin_y),
+                x2: x,
+                y2: round2(origin_y - grid_d),
+                width_mm: GRID_SLAT_WIDTH_MM,
+            });
+        }
+
+        // Mark every model as part of the shared raft so export fuses the plate.
+        self.state.unified_raft_model_ids = self.state.models.iter().map(|m| m.id.clone()).collect();
+        self.state.shared_raft_links = grid_links;
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
         Ok(())

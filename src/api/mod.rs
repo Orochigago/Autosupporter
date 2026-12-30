@@ -17,7 +17,7 @@ use crate::core::models::{PrinterSpec, ResinSpec, TriangulationRequest, Triangul
 use crate::core::plate::{
     ArrangeAnchor, ModelTransformPatch, PlateError, PlateSettings, PlateState, PlateStore, RaftMode,
 };
-use crate::core::satellite::{export_plate_for_satellite, export_plate_for_satellite_zip, SatelliteExportReport};
+use crate::core::satellite::{export_plate_for_satellite, export_plate_for_satellite_models, SatelliteExportReport};
 use crate::core::slicer::{export_with_sidecars, sidecar_status, SidecarStatus, SliceExportReport};
 use crate::net::sdcp_client::{estimate_upload, SdcpV3Client, UploadEstimate};
 
@@ -716,7 +716,7 @@ async fn open_satellite(
             .lock()
             .map_err(|_| lock_err("plate state lock poisoned"))?;
 
-        // If unified raft is active, export single fused STL; otherwise export ZIP with separate models
+        // If unified raft is active, export single fused STL; otherwise export separate model STLs in a folder
         if !store.state.unified_raft_model_ids.is_empty() {
             let (mesh, tri) = store.build_supported_plate_mesh().map_err(map_plate_err)?;
             export_plate_for_satellite(&mesh, &exports_dir, &tri, launch).map_err(|e| ApiError {
@@ -732,7 +732,7 @@ async fn open_satellite(
                 .clone()
                 .ok_or_else(|| PlateError::EmptyPlate)
                 .map_err(map_plate_err)?;
-            export_plate_for_satellite_zip(&store, &exports_dir, &tri, launch).map_err(|e| ApiError {
+            export_plate_for_satellite_models(&store, &exports_dir, &tri, launch).map_err(|e| ApiError {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 code: "SATELLITE_ERROR",
                 message: e.to_string(),

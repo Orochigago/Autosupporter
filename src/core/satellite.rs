@@ -1,18 +1,14 @@
 use std::fs;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zip::write::FileOptions;
-use zip::CompressionMethod;
 
 use crate::core::mesh::{Mesh, MeshError};
 use crate::core::models::TriangulationResult;
 use crate::core::plate::PlateStore;
 use crate::core::support_mesh::build_supported_model_mesh;
-use zip::result::ZipError;
 
 #[derive(Debug, Error)]
 pub enum SatelliteError {
@@ -22,8 +18,6 @@ pub enum SatelliteError {
     Io(#[from] std::io::Error),
     #[error("Mesh error: {0}")]
     Mesh(#[from] MeshError),
-    #[error("ZIP error: {0}")]
-    Zip(#[from] ZipError),
     #[error("failed to launch ELEGOO SatelLite: {0}")]
     LaunchFailed(String),
 }
@@ -151,17 +145,22 @@ Non rigenerare i supporti in SatelLite: la mesh contiene già modello orientato,
     })
 }
 
-/// Exports each model as a separate STL (model + supports + raft) into a ZIP archive.
-/// Used when raft_mode is Grid or Individual (no unified raft).
-pub fn export_plate_for_satellite_zip(
+/// Exports each model as a separate STL (model + supports + raft) into a folder.
+/// Used when raft_mode is Individual (no shared raft).
+///
+/// SatelLite cannot import ZIP archives (the plate comes up empty), so the STLs are
+/// written as plain files to `exports_dir/autosupporter_satellite_models/` and the
+/// report returns the folder path in `stl_path`. When launching, the first STL file
+/// path is passed to SatelLite so the plate opens with at least one model.
+pub fn export_plate_for_satellite_models(
     plate_store: &PlateStore,
     exports_dir: &Path,
     tri: &TriangulationResult,
     launch: bool,
 ) -> Result<SatelliteExportReport, SatelliteError> {
-    fs::create_dir_all(exports_dir)?;
-    let zip_path = exports_dir.join("autosupporter_satellite_plate.zip");
-    let profile_path = exports_dir.join("autosupporter_satellite_profile.txt");
+    let models_dir = exports_dir.join("autosupporter_satellite_models");
+    fs::create_dir_all(&models_dir)?;
+    let profile_path = models_dir.join("autosupporter_satellite_profile.txt");
 
     // Write profile (same as single STL export)
     let profile_txt = format!(
@@ -193,7 +192,7 @@ pub fn export_plate_for_satellite_zip(
         \n\
         [Nota operativa]\n\
         Ogni STL contiene modello orientato + supporti + zattera individuale.\n\
-        Importa lo ZIP in SatelLite: i modelli saranno separati e spostabili.\n",
+        Importa ogni file model_*.stl della cartella in SatelLite: i modelli saranno separati e spostabili.\n",
         tri.printer_id,
         tri.resin_id,
         tri.resin_confidence_tier,
@@ -232,55 +231,50 @@ pub fn export_plate_for_satellite_zip(
     );
     fs::write(&profile_path, &profile_txt)?;
 
-    // Create ZIP with individual model STLs
-    let zip_file = fs::File::create(&zip_path)?;
-    let mut zip = zip::ZipWriter::new(BufWriter::new(zip_file));
-    let options = FileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .unix_permissions(0o644);
-
+    // Write one STL per model (model + supports + raft baked in) into the folder
+    let mut first_stl: Option<PathBuf> = None;
+    let mut total_triangles: usize = 0;
     for m in &plate_store.state.models {
-        let stl_path = plate_store.uploads_dir.join(&m.stl_filename);
-        let bytes = fs::read(&stl_path)?;
+        let src_path = plate_store.uploads_dir.join(&m.stl_filename);
+        let bytes = fs::read(&src_path)?;
         let lifted_mesh = Mesh::from_stl_bytes(&bytes)?;
         let combined = if let Some(sup) = &m.supports {
             build_supported_model_mesh(&lifted_mesh, sup)
         } else {
             lifted_mesh
         };
-        let stl_bytes = combined.to_binary_stl();
-        let entry_name = format!("{}.stl", m.name.replace('/', "_").replace('\\', "_"));
-        zip.start_file(entry_name, options)?;
-        zip.write_all(&stl_bytes)?;
+        total_triangles += combined.triangles.len();
+        let safe_name: String = m
+            .name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                other => other,
+            })
+            .collect();
+        let out_path = models_dir.join(format!("model_{safe_name}.stl"));
+        fs::write(&out_path, combined.to_binary_stl())?;
+        if first_stl.is_none() {
+            first_stl = Some(out_path);
+        }
     }
-
-    // Also include the profile in the ZIP
-    zip.start_file("autosupporter_satellite_profile.txt", options)?;
-    zip.write_all(profile_txt.as_bytes())?;
-
-    zip.finish()?;
 
     let exe = find_elegoo_satellite();
     let mut launched = false;
     if launch {
         let exe_path = exe.as_ref().ok_or(SatelliteError::ExecutableNotFound)?;
-        Command::new(exe_path)
-            .arg(&zip_path)
-            .spawn()
+        // SatelLite accepts STL file paths (not folders): open with the first model.
+        let mut cmd = Command::new(exe_path);
+        if let Some(first) = &first_stl {
+            cmd.arg(first);
+        }
+        cmd.spawn()
             .map_err(|e| SatelliteError::LaunchFailed(e.to_string()))?;
         launched = true;
     }
 
-    let total_triangles: usize = plate_store
-        .state
-        .models
-        .iter()
-        .filter_map(|m| m.supports.as_ref())
-        .map(|_| 0) // placeholder, actual count would require building meshes
-        .sum();
-
     Ok(SatelliteExportReport {
-        stl_path: zip_path.display().to_string(),
+        stl_path: models_dir.display().to_string(),
         profile_path: profile_path.display().to_string(),
         triangle_count: total_triangles,
         launched,
