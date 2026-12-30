@@ -23,6 +23,7 @@ const state = {
   arrangeRaftMode: "unified", // "unified" | "grid"
   plate: null,
   selectedId: null,
+  selectedModels: new Set(), // multi-selection (Shift+Click)
   tool: "orbit", // "orbit" | "move"
   modelGroups: new Map(), // modelId -> { group, partMesh }
   dragging: null,
@@ -76,6 +77,11 @@ const els = {
   selFillBtn: document.getElementById("sel-fill-btn"),
   selMirrorBtn: document.getElementById("sel-mirror-btn"),
   selDupBtn: document.getElementById("sel-dup-btn"),
+  selectionToolbar: document.getElementById("selection-toolbar"),
+  selectionCount: document.getElementById("selection-count"),
+  selDelBtn: document.getElementById("sel-del-btn"),
+  selRaftBtn: document.getElementById("sel-raft-btn"),
+  selClearBtn: document.getElementById("sel-clear-btn"),
   tX: document.getElementById("t-x"),
   tY: document.getElementById("t-y"),
   tRx: document.getElementById("t-rx"),
@@ -154,6 +160,14 @@ const partMatSelected = new THREE.MeshStandardMaterial({
   emissive: 0x3a2906,
   roughness: 0.38,
   metalness: 0.2,
+});
+// Multi-selected models: accent (gold) tint + emissive glow.
+const partMatMulti = new THREE.MeshStandardMaterial({
+  color: 0xf0b84a,
+  emissive: 0xe5a00d,
+  emissiveIntensity: 0.55,
+  roughness: 0.4,
+  metalness: 0.18,
 });
 const supportMats = {
   anchor: new THREE.MeshStandardMaterial({ color: 0xdc5b5b, roughness: 0.45, metalness: 0.1 }),
@@ -325,12 +339,19 @@ function setTool(tool) {
 }
 
 function updateSelectionVisuals() {
+  const selected = state.selectedModels;
   for (const [id, entry] of state.modelGroups.entries()) {
-    entry.partMesh.material = id === state.selectedId ? partMatSelected : partMatDefault;
+    if (selected.has(id)) {
+      entry.partMesh.material = partMatMulti;
+    } else {
+      entry.partMesh.material = id === state.selectedId ? partMatSelected : partMatDefault;
+    }
   }
   for (const li of els.modelsList.querySelectorAll(".model-item")) {
     li.classList.toggle("selected", li.dataset.id === state.selectedId);
+    li.classList.toggle("selected-multi", selected.has(li.dataset.id));
   }
+  updateSelectionToolbar();
   const m = state.plate?.models?.find((item) => item.id === state.selectedId);
   if (!m) {
     els.transformBar.hidden = true;
@@ -347,8 +368,37 @@ function updateSelectionVisuals() {
 }
 
 function selectModel(id) {
+  state.selectedModels.clear();
   state.selectedId = id;
   updateSelectionVisuals();
+}
+
+function toggleModelSelection(id) {
+  if (state.selectedModels.has(id)) {
+    state.selectedModels.delete(id);
+    if (state.selectedId === id) {
+      state.selectedId = state.selectedModels.values().next().value ?? null;
+    }
+  } else {
+    state.selectedModels.add(id);
+    state.selectedId = id;
+  }
+  updateSelectionVisuals();
+}
+
+function clearSelection() {
+  state.selectedModels.clear();
+  state.selectedId = null;
+  updateSelectionVisuals();
+}
+
+function updateSelectionToolbar() {
+  const n = state.selectedModels.size;
+  els.selectionToolbar.hidden = n === 0;
+  if (n > 0) {
+    els.selectionCount.textContent =
+      n === 1 ? "1 modello selezionato" : `${n} modelli selezionati`;
+  }
 }
 
 // Single-flight 3D sync: at most one syncModels3D runs at a time and it always
@@ -413,6 +463,9 @@ async function syncModels3D(models) {
     state.selectedId = models[0]?.id ?? null;
   } else if (!state.selectedId && models.length > 0) {
     state.selectedId = models[0].id;
+  }
+  for (const id of [...state.selectedModels]) {
+    if (!models.some((m) => m.id === id)) state.selectedModels.delete(id);
   }
 
   // Differential sync: unchanged models keep their group (position update only),
@@ -602,17 +655,21 @@ renderer.domElement.addEventListener("pointerdown", (e) => {
   if (hits.length > 0) {
     const modelId = hits[0].object.userData.modelId;
     if (modelId) {
-      selectModel(modelId);
-      if (state.tool === "move") {
-        const hitPt = new THREE.Vector3();
-        if (raycaster.ray.intersectPlane(groundPlane, hitPt)) {
-          const entry = state.modelGroups.get(modelId);
-          state.dragging = {
-            modelId,
-            offsetX: entry.group.position.x - hitPt.x,
-            offsetZ: entry.group.position.z - hitPt.z,
-          };
-          controls.enabled = false;
+      if (e.shiftKey) {
+        toggleModelSelection(modelId);
+      } else {
+        selectModel(modelId);
+        if (state.tool === "move") {
+          const hitPt = new THREE.Vector3();
+          if (raycaster.ray.intersectPlane(groundPlane, hitPt)) {
+            const entry = state.modelGroups.get(modelId);
+            state.dragging = {
+              modelId,
+              offsetX: entry.group.position.x - hitPt.x,
+              offsetZ: entry.group.position.z - hitPt.z,
+            };
+            controls.enabled = false;
+          }
         }
       }
     }
@@ -758,7 +815,10 @@ function renderPlate(resp, reloadMeshes = true) {
     const li = document.createElement("li");
     li.className = "model-item";
     li.dataset.id = m.id;
-    li.addEventListener("click", () => selectModel(m.id));
+    li.addEventListener("click", (e) => {
+      if (e.shiftKey) toggleModelSelection(m.id);
+      else selectModel(m.id);
+    });
     const info = document.createElement("div");
     info.className = "model-info";
     const name = document.createElement("span");
@@ -1179,6 +1239,63 @@ async function deleteModel(id) {
   }
 }
 
+async function deleteSelectedModels() {
+  const ids = [...state.selectedModels];
+  if (!ids.length) return;
+  showError("");
+  showStatus(`Elimino ${ids.length} modelli...`);
+  let error = null;
+  let deleted = 0;
+  for (const id of ids) {
+    try {
+      await apiJson(`/api/plate/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+      deleted += 1;
+    } catch (err) {
+      error = err;
+      break;
+    }
+  }
+  clearSelection();
+  // Refetch so a partially failed batch still leaves the UI in sync with the plate.
+  try {
+    renderPlate(await apiJson("/api/plate"), true);
+  } catch (err) {
+    error = error ?? err;
+  }
+  showStatus("");
+  if (error) {
+    showError(`Eliminati ${deleted}/${ids.length}: ${error.message}`);
+  } else {
+    showStatus(`${deleted} modelli eliminati.`);
+  }
+}
+
+async function arrangeUnifiedSelected() {
+  const ids = [...state.selectedModels];
+  if (ids.length < 2) {
+    showError("Seleziona almeno 2 modelli per creare una zattera unica.");
+    return;
+  }
+  showError("");
+  showStatus("Disposizione con zattera unica...");
+  try {
+    const resp = await apiJson("/api/plate/arrange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        anchor: state.arrangeAnchor,
+        unified_raft_model_ids: ids,
+        raft_mode: "unified",
+      }),
+    });
+    renderPlate(resp, true);
+    showStatus(`Zattera unica creata: ${ids.length} modelli uniti.`);
+  } catch (err) {
+    showStatus("");
+    showError(err.message);
+  }
+}
+
 async function openInSatellite() {
   showError("");
   showStatus("Esportazione piatto supportato e avvio ELEGOO SatelLite...");
@@ -1375,6 +1492,9 @@ async function init() {
     if (m) patchModel(m.id, { mirror_x: !m.mirror_x }, true);
   });
   els.selDupBtn.addEventListener("click", duplicateSelected);
+  els.selDelBtn.addEventListener("click", deleteSelectedModels);
+  els.selRaftBtn.addEventListener("click", arrangeUnifiedSelected);
+  els.selClearBtn.addEventListener("click", clearSelection);
 
   els.stlInput.addEventListener("change", (e) => {
     if (e.target.files?.length) uploadFiles(e.target.files);

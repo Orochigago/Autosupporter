@@ -218,6 +218,11 @@ summary:focus-visible {
   border-color: var(--accent);
 }
 
+.model-item.selected-multi {
+  border-color: var(--accent);
+  background: rgba(229, 160, 13, 0.1);
+}
+
 .model-info {
   min-width: 0;
   display: flex;
@@ -608,6 +613,49 @@ button:active {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   width: 100%;
+}
+
+/* Floating quick-actions pill shown when 1+ models are multi-selected. */
+.selection-toolbar {
+  position: absolute;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  background: rgba(23, 25, 28, 0.96);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  z-index: 15;
+}
+
+.selection-count {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.selection-action {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  background: var(--surface-raised);
+  color: var(--text-primary);
+  border-color: var(--hairline-strong);
+  border-radius: 999px;
+}
+
+.selection-action:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.selection-action.danger:hover {
+  border-color: #ff5c5c;
+  color: #ff8a8a;
 }
 
 .viewport-hud {

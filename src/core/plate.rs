@@ -14,7 +14,10 @@ use crate::core::models::{
     MeshMetrics, PrinterSpec, ResinColor, SupportPreset, TriangulationRequest, TriangulationResult,
 };
 use crate::core::orient::{find_best_orientation_semantic, OrientOptions};
-use crate::core::support_mesh::{build_supported_model_mesh, push_raft_link_bar};
+use crate::core::support_mesh::{
+    build_supported_model_mesh, grid_raft_lattice_links, push_grid_raft_lattice, push_raft_link_bar,
+    GridRaftLattice, GRID_LATTICE_HOLE_MM, GRID_LATTICE_LINE_MM,
+};
 use crate::core::supports::{
     apply_calibration_to_success_score, detect_islands_for_mesh, generate_supports,
     refresh_tensile_safety_factor, DetectedIsland, GeneratedSupports, RaftLink,
@@ -200,6 +203,10 @@ pub struct PlateState {
     pub unified_raft_model_ids: Vec<String>,
     #[serde(default)]
     pub shared_raft_links: Vec<RaftLink>,
+    /// Waffle grid raft (square holes) covering the grid area in Grid mode;
+    /// emitted as triangles by `push_grid_raft_lattice` on export.
+    #[serde(default)]
+    pub grid_raft_lattice: Option<GridRaftLattice>,
     #[serde(default)]
     pub raft_mode: RaftMode,
 }
@@ -214,6 +221,7 @@ impl Default for PlateState {
             capacity: PlateCapacity::default(),
             unified_raft_model_ids: Vec::new(),
             shared_raft_links: Vec::new(),
+            grid_raft_lattice: None,
             raft_mode: RaftMode::default(),
         }
     }
@@ -615,10 +623,10 @@ impl PlateStore {
 
     /// Grid arrangement: models in regular rows x cols with uniform spacing.
     ///
-    /// Also builds a physical grid raft (pallet style): one horizontal slat per row
-    /// spanning the full grid width and one vertical slat per column spanning the full
-    /// grid depth. The slats cross under every model footprint, so all individual rafts
-    /// are welded into a single lattice exported as one fused plate.
+    /// Also builds a physical waffle grid raft: a lattice of crossing ribs with square
+    /// holes spanning the whole grid area (`state.grid_raft_lattice`), turned into
+    /// triangles by `push_grid_raft_lattice` on export. The ribs pass under every model
+    /// footprint, so all individual rafts are welded into a single fused plate.
     fn arrange_grid(
         &mut self,
         anchor: ArrangeAnchor,
@@ -635,6 +643,7 @@ impl PlateStore {
             self.state.models[0].offset_y_mm = 0.0;
             self.state.unified_raft_model_ids.clear();
             self.state.shared_raft_links.clear();
+            self.state.grid_raft_lattice = None;
             self.refresh_capacity_and_collisions(engine);
             self.save()?;
             return Ok(());
@@ -682,35 +691,22 @@ impl PlateStore {
             m.offset_y_mm = round2(origin_y - row as f64 * cell_d - max_d * 0.5 - cy);
         }
 
-        // Physical grid raft: horizontal slats (one per row, full grid width) and
-        // vertical slats (one per column, full grid depth) crossing under the model
-        // centers, forming a pallet-like lattice that connects every model together.
-        const GRID_SLAT_WIDTH_MM: f64 = 2.0;
-        let mut grid_links: Vec<RaftLink> = Vec::with_capacity(rows + cols);
-        for row in 0..rows {
-            let y = round2(origin_y - row as f64 * cell_d - max_d * 0.5);
-            grid_links.push(RaftLink {
-                x1: round2(origin_x),
-                y1: y,
-                x2: round2(origin_x + grid_w),
-                y2: y,
-                width_mm: GRID_SLAT_WIDTH_MM,
-            });
-        }
-        for col in 0..cols {
-            let x = round2(origin_x + col as f64 * cell_w + max_w * 0.5);
-            grid_links.push(RaftLink {
-                x1: x,
-                y1: round2(origin_y),
-                x2: x,
-                y2: round2(origin_y - grid_d),
-                width_mm: GRID_SLAT_WIDTH_MM,
-            });
-        }
+        // Waffle grid raft: crossing ribs with square holes spanning the whole grid
+        // area. `push_grid_raft_lattice` turns this spec into triangles on export;
+        // the matching rib links keep the plate 3D preview in sync.
+        let lattice = GridRaftLattice {
+            min_x: round2(origin_x),
+            max_x: round2(origin_x + grid_w),
+            min_y: round2(origin_y - grid_d),
+            max_y: round2(origin_y),
+            hole_mm: GRID_LATTICE_HOLE_MM,
+            line_mm: GRID_LATTICE_LINE_MM,
+        };
 
         // Mark every model as part of the shared raft so export fuses the plate.
         self.state.unified_raft_model_ids = self.state.models.iter().map(|m| m.id.clone()).collect();
-        self.state.shared_raft_links = grid_links;
+        self.state.shared_raft_links = grid_raft_lattice_links(&lattice);
+        self.state.grid_raft_lattice = Some(lattice);
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
         Ok(())
@@ -925,6 +921,7 @@ impl PlateStore {
             self.state.unified_raft_model_ids.clear();
             self.state.shared_raft_links.clear();
         }
+        self.state.grid_raft_lattice = None;
 
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
@@ -948,6 +945,7 @@ impl PlateStore {
             self.state.models[0].offset_y_mm = 0.0;
             self.state.unified_raft_model_ids.clear();
             self.state.shared_raft_links.clear();
+            self.state.grid_raft_lattice = None;
             self.refresh_capacity_and_collisions(engine);
             self.save()?;
             return Ok(());
@@ -1054,6 +1052,7 @@ impl PlateStore {
 
         self.state.unified_raft_model_ids.clear();
         self.state.shared_raft_links.clear();
+        self.state.grid_raft_lattice = None;
         self.refresh_capacity_and_collisions(engine);
         self.save()?;
         Ok(())
@@ -1628,9 +1627,14 @@ impl PlateStore {
                 merged_tris.push(t.translate(m.offset_x_mm, m.offset_y_mm, 0.0));
             }
         }
-        // Include shared unified-raft connector bars in the exported STL mesh.
-        for link in &self.state.shared_raft_links {
-            push_raft_link_bar(&mut merged_tris, link, tri.supports.raft_thickness_mm, tri.supports.raft_bevel_deg);
+        // Grid mode: emit the waffle lattice (square holes) as non-overlapping boxes;
+        // other modes include shared unified-raft connector bars in the exported STL.
+        if let Some(lattice) = &self.state.grid_raft_lattice {
+            push_grid_raft_lattice(&mut merged_tris, lattice, tri.supports.raft_thickness_mm);
+        } else {
+            for link in &self.state.shared_raft_links {
+                push_raft_link_bar(&mut merged_tris, link, tri.supports.raft_thickness_mm, tri.supports.raft_bevel_deg);
+            }
         }
         Ok((Mesh { triangles: merged_tris }, tri))
     }
